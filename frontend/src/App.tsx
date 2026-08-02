@@ -1,8 +1,9 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { useEditor } from './hooks/useEditor';
 import { Editor } from './components/Editor';
 import { Toolbar } from './components/Toolbar';
 import { Timeline } from './components/Timeline';
+import { CommentsPanel } from './components/CommentsPanel';
 
 const App: React.FC = () => {
   const urlParams = new URLSearchParams(window.location.search);
@@ -16,8 +17,12 @@ const App: React.FC = () => {
 
   const {
     text,
+    title,
+    refs,
     insertText,
     deleteRange,
+    runTransaction,
+    cancelTransaction,
     cursors,
     connectedSites,
     connectionStatus,
@@ -26,8 +31,45 @@ const App: React.FC = () => {
     opLog,
     caret,
     stateHash,
-    siteId
+    siteId,
+    comments,
+    suggestions,
+    addComment,
+    resolveComment,
+    proposeSuggestion,
+    acceptSuggestion,
+    rejectSuggestion
   } = useEditor({ docId, userName });
+
+  const [selection, setSelection] = useState<{ start: number; end: number } | null>(null);
+
+  const [txTitle, setTxTitle] = useState('');
+  const [txRefTarget, setTxRefTarget] = useState('notes');
+  useEffect(() => {
+    setTxTitle(title);
+  }, [title]);
+
+  // 一次命令：同时修改标题 + 正文 + 引用关系（原子事务）
+  const handleApplyTransaction = () => {
+    const refTarget = txRefTarget.trim();
+    runTransaction((tx) => {
+      if (txTitle !== title) tx.setTitle(docId, txTitle);
+      if (refTarget) {
+        const pos = text.length;
+        tx.insert(docId, `${text.length === 0 || text.endsWith('\n') ? '' : '\n'}[ref→${refTarget}]`, pos)
+          .setRef(docId, 'link', refTarget);
+      }
+    });
+  };
+
+  // 取消事务：以取消标记替代成员（演示原子取消）
+  const handleCancelTransaction = () => {
+    cancelTransaction((tx) => {
+      tx.setTitle(docId, txTitle)
+        .insert(docId, '[cancelled]', text.length)
+        .setRef(docId, 'link', txRefTarget.trim() || null);
+    });
+  };
 
   const handleNameSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -98,7 +140,9 @@ const App: React.FC = () => {
 
         <div className="bg-white rounded-lg shadow p-4 mb-4">
           <div className="flex items-center justify-between mb-3">
-            <h2 className="text-lg font-medium text-gray-700">文档内容</h2>
+            <h2 className="text-lg font-medium text-gray-700">
+              {title || '（未命名文档）'}
+            </h2>
             <div className="text-sm text-gray-500">
               {wordCount} 字 | {lineCount} 行
             </div>
@@ -111,7 +155,56 @@ const App: React.FC = () => {
             cursors={cursors}
             localSiteId={siteId}
             caret={caret}
+            onSelectionChange={(start, end) => setSelection({ start, end })}
           />
+        </div>
+
+        <CommentsPanel
+          comments={comments}
+          suggestions={suggestions}
+          selection={selection}
+          onAddComment={addComment}
+          onResolveComment={resolveComment}
+          onProposeSuggestion={proposeSuggestion}
+          onAcceptSuggestion={acceptSuggestion}
+          onRejectSuggestion={rejectSuggestion}
+        />
+
+        <div className="bg-white rounded-lg shadow p-4 mb-4">
+          <h3 className="text-sm font-medium text-gray-700 mb-3">原子事务（标题 + 正文 + 引用一次生效）</h3>
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="text"
+              value={txTitle}
+              onChange={(e) => setTxTitle(e.target.value)}
+              placeholder="文档标题"
+              className="px-3 py-1.5 text-sm border border-gray-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-500 w-48"
+            />
+            <input
+              type="text"
+              value={txRefTarget}
+              onChange={(e) => setTxRefTarget(e.target.value)}
+              placeholder="引用目标文档 ID"
+              className="px-3 py-1.5 text-sm border border-gray-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-500 w-40"
+            />
+            <button
+              onClick={handleApplyTransaction}
+              className="px-3 py-1.5 text-sm bg-blue-500 text-white rounded hover:bg-blue-600 transition-colors"
+            >
+              应用事务
+            </button>
+            <button
+              onClick={handleCancelTransaction}
+              className="px-3 py-1.5 text-sm bg-gray-500 text-white rounded hover:bg-gray-600 transition-colors"
+            >
+              取消事务
+            </button>
+          </div>
+          <div className="mt-2 text-xs text-gray-500">
+            引用关系: {Object.keys(refs).length === 0
+              ? '（无）'
+              : Object.entries(refs).map(([k, v]) => `${k} → ${v ?? '已移除'}`).join('，')}
+          </div>
         </div>
 
         <div className="bg-white rounded-lg shadow p-4">
@@ -122,6 +215,7 @@ const App: React.FC = () => {
             <li>• 操作时间线区分 未确认 / 已确认 / pending / 去重 四种状态</li>
             <li>• 光标锚定元素 ID，目标被删除后自动移动到最近可见元素</li>
             <li>• 删除的字符以 tombstone 标记保留；所有客户端确认水位越过后服务端压缩为快照</li>
+            <li>• 选中文本可添加评论或建议修改；评论区间被完全删除后标记为孤立，接受建议生成普通事务（幂等），拒绝只改状态</li>
           </ul>
         </div>
       </div>

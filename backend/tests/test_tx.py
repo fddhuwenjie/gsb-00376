@@ -98,17 +98,17 @@ def test_two_doc_cross_reference():
 def test_tx_cancel_marker_first_and_leaked_members():
     a, b, c = make_mgr("A"), make_mgr("B"), make_mgr("C")
     builder = a.begin_tx().insert("doc1", "xyz", 0).set_title("doc1", "cancelled")
-    marker, members = a.commit_cancel_local(builder, "doc1")
-    assert marker["seq"] == 5  # 4 个成员占用 seq 1..4
+    marker = a.commit_cancel_local(builder, "doc1")
+    assert marker["seq"] == 1  # 标记占作者下一个连续 seq
 
     for replica in (b, c):
         replica.route(marker)
+        replica.route(marker)  # 重放
         assert replica.get_tx_status(builder.id) == "cancelled"
-        deliver(replica, members, times=2)  # 泄露成员 + 重放 → 全部 no-op
         assert replica.get_engine("doc1").get_text() == ""
         assert replica.get_engine("doc1").get_title() == ""
         assert len(replica.get_engine("doc1").get_all_nodes()) == 0
-        # 版本向量与作者一致（成员 + 标记连续占位）
+        # 版本向量与作者一致（标记占位推进）
         assert replica.get_engine("doc1").get_version() == a.get_engine("doc1").get_version()
 
     # 取消后作者继续新事务，副本照常收敛
@@ -120,6 +120,28 @@ def test_tx_cancel_marker_first_and_leaked_members():
     assert b.get_doc_set_hash() == a.get_doc_set_hash()
     assert c.get_doc_set_hash() == a.get_doc_set_hash()
     assert b.get_tx_hash() == c.get_tx_hash()
+
+
+def test_cross_doc_same_opid_deps_not_confused():
+    """跨文档相同 opId 不得互相满足依赖（回归）。"""
+    a = make_mgr("A")
+    base = a.get_engine("doc2").local_insert("y", 0)  # doc2/A:1
+    tx = a.begin_tx().insert("doc1", "x", 0).insert("doc2", "z", 1)
+    envs = a.commit_local(tx)
+    assert envs[0]["opId"] == "A:1"   # doc1/A:1
+    assert envs[1]["opId"] == "A:2"   # doc2/A:2
+    assert "A:1" in envs[1]["deps"]   # 指 doc2 的 A:1，不是 doc1 的
+
+    b = make_mgr("B")
+    deliver(b, envs)  # 只投递 tx 成员：doc1/A:1 不得被误认为 doc2/A:1 的依赖
+    assert b.get_tx_status(tx.id) == "unresolved"
+    assert b.get_engine("doc2").get_text() == ""
+
+    b.route(base)  # 补齐 doc2/A:1 → 解析且顺序正确
+    assert b.get_tx_status(tx.id) == "applied"
+    assert b.get_engine("doc2").get_text() == "yz"
+    assert b.get_engine("doc1").get_text() == "x"
+    assert b.get_doc_set_hash() == a.get_doc_set_hash()
 
 
 def test_seeded_multi_tx_traces_converge():

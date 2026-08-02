@@ -13,14 +13,45 @@ import {
   OpEnvelope,
   Payload,
   RegisterEntry,
+  CommentEntry,
+  SuggestionEntry,
   Snapshot,
   makeOpId,
   compareIds,
   stateHash,
 } from './envelope';
 
-export type { OpEnvelope, Payload, RegisterEntry, Snapshot };
+export type { OpEnvelope, Payload, RegisterEntry, CommentEntry, SuggestionEntry, Snapshot };
 export type Operation = OpEnvelope;
+
+export type CommentStatus = 'open' | 'orphaned' | 'resolved';
+export type SuggestionStatus = 'pending' | 'accepted' | 'rejected';
+
+export interface CommentState {
+  commentId: string;
+  anchorStart: string | null;
+  anchorEnd: string | null;
+  text: string;
+  authorId: string;
+  status: CommentStatus;
+  startPos: number;
+  endPos: number;
+  /** 锚点区间当前可见文本 */
+  quote: string;
+}
+
+export interface SuggestionState {
+  suggestionId: string;
+  anchorStart: string | null;
+  anchorEnd: string | null;
+  leftOf: string | null;
+  replacement: string;
+  authorId: string;
+  status: SuggestionStatus;
+  startPos: number;
+  endPos: number;
+  quote: string;
+}
 
 export type ApplyStatus = 'applied' | 'pending' | 'duplicate';
 
@@ -58,6 +89,13 @@ export class RGA {
   private redirects: Map<string, string | null> = new Map();
   /** 文档级寄存器（标题、引用等），LWW 按 (actorId, seq) 全序 */
   private registers: Map<string, RegisterEntry> = new Map();
+  /** 评论：commentId（= opId）→ 锚点/文本/解决状态 */
+  private comments: Map<string, { anchorStart: string | null; anchorEnd: string | null; text: string; authorId: string; resolvedBy: [string, number] | null }> = new Map();
+  /** 建议：suggestionId（= opId）→ 锚点/替换文本 */
+  private suggestions: Map<string, { anchorStart: string | null; anchorEnd: string | null; leftOf: string | null; replacement: string; authorId: string }> = new Map();
+  /** 接受/反对事件：suggestionId → 最大 (actorId, seq) */
+  private accepts: Map<string, [string, number]> = new Map();
+  private rejects: Map<string, [string, number]> = new Map();
 
   constructor(actorId: string, documentId = 'default') {
     this.actorId = actorId;
@@ -93,12 +131,14 @@ export class RGA {
     return [...this.pending.values()];
   }
 
-  /** opId 已解析（seen 或被版本向量水位覆盖，如快照/压缩涵盖的旧操作） */
+  /** opId/元素 ID 已解析（seen、版本向量水位覆盖，或元素已存在——originLeft 类依赖） */
   has(opId: string): boolean {
     if (this.seen.has(opId)) return true;
+    if (this.nodes.has(opId)) return true;
     const idx = opId.lastIndexOf(':');
     const seq = parseInt(opId.slice(idx + 1), 10);
-    return seq <= (this.version.get(opId.slice(0, idx)) ?? 0);
+    // 版本向量只覆盖 seq >= 1（seq=0 的共享节点 id 不得被水位误判为已覆盖）
+    return seq >= 1 && seq <= (this.version.get(opId.slice(0, idx)) ?? 0);
   }
 
   // ------------------------------------------------------------------ 本地操作
@@ -193,9 +233,9 @@ export class RGA {
     const opId = makeOpId(this.actorId, seq);
     const deps: string[] = [...extraDeps];
     if (seq > 1) deps.push(makeOpId(this.actorId, seq - 1));
-    // insert 的元素 ID 即 opId（nodeId 可能由 builder 留空）
+    // insert 的元素 ID 默认取 opId（接受建议等场景会传入共享确定性 nodeId）
     const finalPayload =
-      payload.type === 'insert' ? { ...payload, nodeId: opId } : payload;
+      payload.type === 'insert' && !payload.nodeId ? { ...payload, nodeId: opId } : payload;
     return {
       documentId: this.documentId,
       actorId: this.actorId,
@@ -235,6 +275,231 @@ export class RGA {
     const out: Record<string, RegisterEntry> = {};
     this.registers.forEach((v, k) => {
       out[k] = [v[0], v[1], v[2]];
+    });
+    return out;
+  }
+
+  // ------------------------------------------------------------------ 评论与建议
+
+  /** 评论锚点（含区间端点元素 ID）；commentId 即该操作的 opId，全局唯一 */
+  localAddComment(anchorStart: string | null, anchorEnd: string | null, text: string): OpEnvelope {
+    const seq = this.getSeq() + 1;
+    const commentId = makeOpId(this.actorId, seq);
+    const env = this.buildOp(
+      { type: 'add_comment', commentId, anchorStart, anchorEnd, text },
+      [anchorStart, anchorEnd].filter((x): x is string => x !== null)
+    );
+    this.apply(env);
+    return env;
+  }
+
+  localResolveComment(commentId: string): OpEnvelope | null {
+    if (!this.comments.has(commentId)) return null;
+    const env = this.buildOp({ type: 'resolve_comment', commentId }, [commentId]);
+    this.apply(env);
+    return env;
+  }
+
+  /**
+   * 建议修改：锚定 [anchorStart, anchorEnd]（含），leftOf 为 anchorStart
+   * 左侧邻居（接受建议时替换文本的确定性插入锚点，跨客户端共享）。
+   * suggestionId 即该操作的 opId。
+   */
+  localPropose(
+    anchorStart: string | null,
+    anchorEnd: string | null,
+    replacement: string
+  ): OpEnvelope {
+    const seq = this.getSeq() + 1;
+    const suggestionId = makeOpId(this.actorId, seq);
+    // leftOf：anchorStart 在链表中的直接前驱（含 tombstone）
+    let leftOf: string | null = null;
+    if (anchorStart !== null) {
+      let cur = this.head;
+      let prev: string | null = null;
+      while (cur !== null) {
+        if (cur === anchorStart) {
+          leftOf = prev;
+          break;
+        }
+        prev = cur;
+        cur = this.succ.get(cur) ?? null;
+      }
+    }
+    const env = this.buildOp(
+      { type: 'propose_suggestion', suggestionId, anchorStart, anchorEnd, leftOf, replacement },
+      [anchorStart, anchorEnd].filter((x): x is string => x !== null)
+    );
+    this.apply(env);
+    return env;
+  }
+
+  localReject(suggestionId: string): OpEnvelope | null {
+    if (!this.suggestions.has(suggestionId)) return null;
+    const env = this.buildOp({ type: 'reject_suggestion', suggestionId }, [suggestionId]);
+    this.apply(env);
+    return env;
+  }
+
+  getSuggestion(suggestionId: string) {
+    return this.suggestions.get(suggestionId) ?? null;
+  }
+
+  /** [anchorStart, anchorEnd] 区间（含）内当前可见元素 ID（链表顺序） */
+  visibleIdsInRange(anchorStart: string | null, anchorEnd: string | null): string[] {
+    const out: string[] = [];
+    let cur = this.head;
+    let inRange = anchorStart === null;
+    while (cur !== null) {
+      const n = this.nodes.get(cur);
+      if (!n) break;
+      if (cur === anchorStart) inRange = true;
+      if (inRange && n.visible) out.push(cur);
+      if (cur === anchorEnd) break;
+      cur = this.succ.get(cur) ?? null;
+    }
+    return out;
+  }
+
+  /**
+   * 锚点区间解析：返回 {startPos, endPos, empty, anchorsDeleted}。
+   * 起点：anchorStart（含）向右最近可见元素的可见下标；终点：anchorEnd（含）
+   * 向左最近可见元素下标 +1。已删除（tombstone 或已压缩 redirect）的锚点
+   * 参与 orphaned 判定：区间解析为空且锚点已删除 → orphaned。
+   */
+  private resolveAnchorRange(anchorStart: string | null, anchorEnd: string | null) {
+    const all = this.getAllNodes();
+    const visibleIdx: number[] = [];
+    let total = 0;
+    all.forEach((n) => {
+      visibleIdx.push(n.visible ? total++ : -1);
+    });
+
+    const positionOf = (id: string | null, fallback: number, isStart: boolean): number => {
+      if (id === null) return fallback;
+      if (this.nodes.has(id)) return all.findIndex((n) => n.id === id);
+      // 已压缩 tombstone：起点取其 redirect 目标之后，终点取其 redirect 目标
+      const r = this.resolveLeft(id);
+      if (r === null) return fallback;
+      const idx = all.findIndex((n) => n.id === r);
+      return isStart ? idx + 1 : idx;
+    };
+    const isDeleted = (id: string | null): boolean => {
+      if (id === null) return false;
+      if (this.nodes.has(id)) return !this.nodes.get(id)!.visible;
+      return this.redirects.has(id);
+    };
+
+    const startIdx = positionOf(anchorStart, 0, true);
+    const endIdx = positionOf(anchorEnd, all.length - 1, false);
+
+    let startPos = total;
+    for (let i = Math.max(0, startIdx); i < all.length; i++) {
+      if (visibleIdx[i] >= 0) {
+        startPos = visibleIdx[i];
+        break;
+      }
+    }
+    let endPos = 0;
+    for (let i = Math.min(endIdx, all.length - 1); i >= 0; i--) {
+      if (visibleIdx[i] >= 0) {
+        endPos = visibleIdx[i] + 1;
+        break;
+      }
+    }
+    return {
+      startPos,
+      endPos,
+      empty: startPos >= endPos,
+      anchorsDeleted: isDeleted(anchorStart) || isDeleted(anchorEnd),
+    };
+  }
+
+  /** 评论状态：resolved（显式解决）> orphaned（区间完全删除）> open */
+  getCommentState(commentId: string): CommentState | null {
+    const c = this.comments.get(commentId);
+    if (!c) return null;
+    const range = this.resolveAnchorRange(c.anchorStart, c.anchorEnd);
+    const status: CommentStatus = c.resolvedBy
+      ? 'resolved'
+      : range.empty && range.anchorsDeleted
+        ? 'orphaned'
+        : 'open';
+    return {
+      commentId,
+      anchorStart: c.anchorStart,
+      anchorEnd: c.anchorEnd,
+      text: c.text,
+      authorId: c.authorId,
+      status,
+      startPos: range.startPos,
+      endPos: Math.max(range.startPos, range.endPos),
+      quote: this.getText().slice(range.startPos, Math.max(range.startPos, range.endPos)),
+    };
+  }
+
+  listComments(): CommentState[] {
+    return [...this.comments.keys()]
+      .sort()
+      .map((id) => this.getCommentState(id)!)
+      .filter(Boolean);
+  }
+
+  /** 建议状态：取 accept/reject 中 (actorId, seq) 较大一方；平手优先 accepted */
+  getSuggestionStatus(suggestionId: string): SuggestionStatus {
+    const acc = this.accepts.get(suggestionId);
+    const rej = this.rejects.get(suggestionId);
+    if (!acc && !rej) return 'pending';
+    if (acc && (!rej || acc[0] > rej[0] || (acc[0] === rej[0] && acc[1] >= rej[1]))) {
+      return 'accepted';
+    }
+    return 'rejected';
+  }
+
+  getSuggestionState(suggestionId: string): SuggestionState | null {
+    const s = this.suggestions.get(suggestionId);
+    if (!s) return null;
+    const range = this.resolveAnchorRange(s.anchorStart, s.anchorEnd);
+    return {
+      suggestionId,
+      anchorStart: s.anchorStart,
+      anchorEnd: s.anchorEnd,
+      leftOf: s.leftOf,
+      replacement: s.replacement,
+      authorId: s.authorId,
+      status: this.getSuggestionStatus(suggestionId),
+      startPos: range.startPos,
+      endPos: Math.max(range.startPos, range.endPos),
+      quote: this.getText().slice(range.startPos, Math.max(range.startPos, range.endPos)),
+    };
+  }
+
+  listSuggestions(): SuggestionState[] {
+    return [...this.suggestions.keys()]
+      .sort()
+      .map((id) => this.getSuggestionState(id)!)
+      .filter(Boolean);
+  }
+
+  getCommentEntries(): Record<string, CommentEntry> {
+    const out: Record<string, CommentEntry> = {};
+    this.comments.forEach((c, id) => {
+      out[id] = [c.anchorStart, c.anchorEnd, c.text, c.authorId, c.resolvedBy?.[0] ?? '', c.resolvedBy?.[1] ?? 0];
+    });
+    return out;
+  }
+
+  getSuggestionEntries(): Record<string, SuggestionEntry> {
+    const out: Record<string, SuggestionEntry> = {};
+    this.suggestions.forEach((s, id) => {
+      const status = this.getSuggestionStatus(id);
+      const by: [string, number] =
+        status === 'accepted'
+          ? this.accepts.get(id)!
+          : status === 'rejected'
+            ? this.rejects.get(id)!
+            : ['', 0];
+      out[id] = [s.anchorStart, s.anchorEnd, s.leftOf, s.replacement, s.authorId, by[0], by[1], status];
     });
     return out;
   }
@@ -328,8 +593,48 @@ export class RGA {
       this.setRegisterLWW('__title__', payload.title, env.actorId, env.seq);
     } else if (payload.type === 'set_ref') {
       this.setRegisterLWW(`ref:${payload.refId}`, payload.targetDoc, env.actorId, env.seq);
+    } else if (payload.type === 'add_comment') {
+      if (!this.comments.has(payload.commentId)) {
+        this.comments.set(payload.commentId, {
+          anchorStart: payload.anchorStart,
+          anchorEnd: payload.anchorEnd,
+          text: payload.text,
+          authorId: env.actorId,
+          resolvedBy: null,
+        });
+      }
+    } else if (payload.type === 'resolve_comment') {
+      const c = this.comments.get(payload.commentId);
+      if (c) {
+        c.resolvedBy = this.maxActorSeq(c.resolvedBy, [env.actorId, env.seq]);
+      }
+    } else if (payload.type === 'propose_suggestion') {
+      if (!this.suggestions.has(payload.suggestionId)) {
+        this.suggestions.set(payload.suggestionId, {
+          anchorStart: payload.anchorStart,
+          anchorEnd: payload.anchorEnd,
+          leftOf: payload.leftOf,
+          replacement: payload.replacement,
+          authorId: env.actorId,
+        });
+      }
+    } else if (payload.type === 'accept_suggestion') {
+      this.accepts.set(
+        payload.suggestionId,
+        this.maxActorSeq(this.accepts.get(payload.suggestionId) ?? null, [env.actorId, env.seq])
+      );
+    } else if (payload.type === 'reject_suggestion') {
+      this.rejects.set(
+        payload.suggestionId,
+        this.maxActorSeq(this.rejects.get(payload.suggestionId) ?? null, [env.actorId, env.seq])
+      );
     }
     // tx_cancel：引擎层无效果（由 TxManager 处理成员 no-op）
+  }
+
+  private maxActorSeq(cur: [string, number] | null, next: [string, number]): [string, number] {
+    if (!cur || next[0] > cur[0] || (next[0] === cur[0] && next[1] > cur[1])) return next;
+    return cur;
   }
 
   /** 寄存器 LWW：仅当 (actorId, seq) 全序更大时覆盖，与到达顺序无关 */
@@ -387,13 +692,15 @@ export class RGA {
     return this.nodes.has(id);
   }
 
-  /** 状态哈希：版本向量 + 节点表（含 tombstone）+ redirect 表 + 寄存器，跨端可重算验证 */
+  /** 状态哈希：版本向量+节点表+redirect+寄存器+评论+建议，跨端可重算验证 */
   getStateHash(): string {
     return stateHash(
       this.getVersion(),
       this.getAllNodes().map((n) => [n.id, n.char, n.visible, n.originLeft]),
       this.getRedirects(),
-      this.getRegisterEntries()
+      this.getRegisterEntries(),
+      this.getCommentEntries(),
+      this.getSuggestionEntries()
     );
   }
 
@@ -406,13 +713,17 @@ export class RGA {
     );
     const redirects = this.getRedirects();
     const registers = this.getRegisterEntries();
+    const comments = this.getCommentEntries();
+    const suggestions = this.getSuggestionEntries();
     return {
       documentId: this.documentId,
       version,
       nodes,
       redirects,
       registers,
-      hash: stateHash(version, nodes, redirects, registers),
+      comments,
+      suggestions,
+      hash: stateHash(version, nodes, redirects, registers, comments, suggestions),
     };
   }
 
@@ -421,7 +732,9 @@ export class RGA {
     const version: Record<string, number> = { ...snapshot.version };
     const redirects: Record<string, string | null> = { ...(snapshot.redirects ?? {}) };
     const registers: Record<string, RegisterEntry> = { ...(snapshot.registers ?? {}) };
-    const expected = stateHash(version, snapshot.nodes, redirects, registers);
+    const comments: Record<string, CommentEntry> = { ...(snapshot.comments ?? {}) };
+    const suggestions: Record<string, SuggestionEntry> = { ...(snapshot.suggestions ?? {}) };
+    const expected = stateHash(version, snapshot.nodes, redirects, registers, comments, suggestions);
     if (expected !== snapshot.hash) {
       throw new Error(`snapshot hash mismatch: expected ${expected}, got ${snapshot.hash}`);
     }
@@ -434,6 +747,30 @@ export class RGA {
     this.registers = new Map(
       Object.entries(registers).map(([k, v]): [string, RegisterEntry] => [k, [v[0], v[1], v[2]]])
     );
+    this.comments = new Map(
+      Object.entries(comments).map(([id, v]) => [
+        id,
+        {
+          anchorStart: v[0],
+          anchorEnd: v[1],
+          text: v[2],
+          authorId: v[3],
+          resolvedBy: v[4] ? ([v[4], v[5]] as [string, number]) : null,
+        },
+      ])
+    );
+    this.suggestions = new Map(
+      Object.entries(suggestions).map(([id, v]) => [
+        id,
+        { anchorStart: v[0], anchorEnd: v[1], leftOf: v[2], replacement: v[3], authorId: v[4] },
+      ])
+    );
+    this.accepts = new Map();
+    this.rejects = new Map();
+    Object.entries(suggestions).forEach(([id, v]) => {
+      if (v[7] === 'accepted') this.accepts.set(id, [v[5], v[6]]);
+      else if (v[7] === 'rejected') this.rejects.set(id, [v[5], v[6]]);
+    });
     this.head = null;
     let prev: string | null = null;
     for (const [id, char, visible, originLeft] of snapshot.nodes) {

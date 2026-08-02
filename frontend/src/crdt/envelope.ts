@@ -14,7 +14,12 @@ export type Payload =
   | { type: 'delete'; targetId: string }
   | { type: 'set_title'; title: string }
   | { type: 'set_ref'; refId: string; targetDoc: string | null }
-  | { type: 'tx_cancel'; txId: string };
+  | { type: 'tx_cancel'; txId: string }
+  | { type: 'add_comment'; commentId: string; anchorStart: string | null; anchorEnd: string | null; text: string }
+  | { type: 'resolve_comment'; commentId: string }
+  | { type: 'propose_suggestion'; suggestionId: string; anchorStart: string | null; anchorEnd: string | null; leftOf: string | null; replacement: string }
+  | { type: 'accept_suggestion'; suggestionId: string }
+  | { type: 'reject_suggestion'; suggestionId: string };
 
 /**
  * 事务信息：同一事务的所有子操作共享 id。
@@ -41,6 +46,12 @@ export interface OpEnvelope {
 /** 寄存器值：[value, actorId, seq]，LWW 按 (actorId, seq) 全序 */
 export type RegisterEntry = [string | null, string, number];
 
+/** 评论持久化条目：commentId → [anchorStart, anchorEnd, text, authorId, resolvedByActor|'', resolvedBySeq] */
+export type CommentEntry = [string | null, string | null, string, string, string, number];
+
+/** 建议持久化条目：suggestionId → [anchorStart, anchorEnd, leftOf, replacement, authorId, statusByActor, statusBySeq, status] */
+export type SuggestionEntry = [string | null, string | null, string | null, string, string, string, number, string];
+
 export interface Snapshot {
   documentId: string;
   /** 版本向量：actor -> 已连续应用的最大 seq */
@@ -51,7 +62,11 @@ export interface Snapshot {
   redirects: Record<string, string | null>;
   /** 文档级寄存器（标题、引用等），key → RegisterEntry */
   registers: Record<string, RegisterEntry>;
-  /** sha256(canonical(version, nodes, redirects, registers))，可被任一端重算验证 */
+  /** 评论锚点与状态（orphaned 为派生态，不入快照） */
+  comments: Record<string, CommentEntry>;
+  /** 建议锚点、替换文本与裁定状态 */
+  suggestions: Record<string, SuggestionEntry>;
+  /** sha256(canonical(...))，可被任一端重算验证 */
   hash: string;
 }
 
@@ -77,11 +92,17 @@ export function compareIds(a: string, b: string): number {
  * 规范化串：版本向量 + 节点表 + redirect 表 + 寄存器表。
  * 字符以 UTF-16 code unit 数值表示，保证 TS 与 Python 逐字节一致。
  */
+function encodeText(s: string | null): string {
+  return s === null ? '' : [...s].map((c) => c.charCodeAt(0)).join('.');
+}
+
 export function canonicalString(
   version: Record<string, number>,
   nodes: Array<[string, string, boolean, string | null]>,
   redirects: Record<string, string | null> = {},
-  registers: Record<string, RegisterEntry> = {}
+  registers: Record<string, RegisterEntry> = {},
+  comments: Record<string, CommentEntry> = {},
+  suggestions: Record<string, SuggestionEntry> = {}
 ): string {
   const vvPart = Object.keys(version)
     .sort()
@@ -100,20 +121,35 @@ export function canonicalString(
     .sort()
     .map((k) => {
       const [value, actor, seq] = registers[k];
-      const v = value === null ? '' : [...value].map((c) => c.charCodeAt(0)).join('.');
-      return `${k}>${v}@${actor}:${seq}`;
+      return `${k}>${encodeText(value)}@${actor}:${seq}`;
     })
     .join(',');
-  return `${vvPart}\n${nodesPart}\n${redirectPart}\n${registerPart}`;
+  const commentPart = Object.keys(comments)
+    .sort()
+    .map((k) => {
+      const [anchorStart, anchorEnd, text, author, resActor, resSeq] = comments[k];
+      return `${k}>${anchorStart ?? ''},${anchorEnd ?? ''},${encodeText(text)},${author},${resActor}:${resSeq}`;
+    })
+    .join(',');
+  const suggestionPart = Object.keys(suggestions)
+    .sort()
+    .map((k) => {
+      const [anchorStart, anchorEnd, leftOf, replacement, author, stActor, stSeq, status] = suggestions[k];
+      return `${k}>${anchorStart ?? ''},${anchorEnd ?? ''},${leftOf ?? ''},${encodeText(replacement)},${author},${stActor}:${stSeq},${status}`;
+    })
+    .join(',');
+  return `${vvPart}\n${nodesPart}\n${redirectPart}\n${registerPart}\n${commentPart}\n${suggestionPart}`;
 }
 
 export function stateHash(
   version: Record<string, number>,
   nodes: Array<[string, string, boolean, string | null]>,
   redirects: Record<string, string | null> = {},
-  registers: Record<string, RegisterEntry> = {}
+  registers: Record<string, RegisterEntry> = {},
+  comments: Record<string, CommentEntry> = {},
+  suggestions: Record<string, SuggestionEntry> = {}
 ): string {
-  return sha256Hex(canonicalString(version, nodes, redirects, registers));
+  return sha256Hex(canonicalString(version, nodes, redirects, registers, comments, suggestions));
 }
 
 // ---------------------------------------------------------------------------

@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
-import { RGA, OpEnvelope, CursorInfo } from '../crdt/rga';
+import { RGA, OpEnvelope, CursorInfo, CommentState, SuggestionState } from '../crdt/rga';
+import { TxManager, TxBuilder, RouteStatus } from '../crdt/tx';
 import { WebSocketClient, ConnectionStatus } from '../network/websocket';
 import { OfflineStorage } from '../network/offline';
 
@@ -11,11 +12,23 @@ export interface UseEditorOptions {
 /** 时间线操作状态：未确认 / 已确认 / pending（等待依赖）/ 去重 */
 export type OpLogStatus = 'unconfirmed' | 'confirmed' | 'pending' | 'duplicate';
 
+export type OpLogKind =
+  | 'insert'
+  | 'delete'
+  | 'set_title'
+  | 'set_ref'
+  | 'tx_cancel'
+  | 'add_comment'
+  | 'resolve_comment'
+  | 'propose_suggestion'
+  | 'accept_suggestion'
+  | 'reject_suggestion';
+
 export interface OpLogEntry {
   opId: string;
   actorId: string;
   seq: number;
-  kind: 'insert' | 'delete';
+  kind: OpLogKind;
   detail: string;
   status: OpLogStatus;
 }
@@ -32,9 +45,15 @@ export interface Caret {
 
 export interface UseEditorReturn {
   text: string;
+  title: string;
+  refs: Record<string, string | null>;
   rga: RGA | null;
   insertText: (text: string, position: number) => void;
   deleteRange: (start: number, end: number) => void;
+  /** 一次命令原子修改正文/标题/引用关系（跨文档事务） */
+  runTransaction: (recipe: (tx: TxBuilder) => void) => void;
+  /** 取消事务（以取消标记替代成员发送） */
+  cancelTransaction: (recipe: (tx: TxBuilder) => void) => void;
   cursors: Map<string, ResolvedCursor>;
   connectedSites: Map<string, string>;
   connectionStatus: ConnectionStatus;
@@ -44,12 +63,27 @@ export interface UseEditorReturn {
   caret: Caret | null;
   siteId: string;
   stateHash: string;
+  /** 评论（锚点已解析为可见区间；orphaned 为派生态） */
+  comments: CommentState[];
+  /** 建议修改（pending/accepted/rejected） */
+  suggestions: SuggestionState[];
+  /** 对可见区间 [start, end) 添加评论（锚定端点元素 ID） */
+  addComment: (start: number, end: number, text: string) => void;
+  resolveComment: (commentId: string) => void;
+  /** 对可见区间 [start, end) 提出替换建议 */
+  proposeSuggestion: (start: number, end: number, replacement: string) => void;
+  /** 接受建议：生成普通 CRDT 事务（并发/重复接受幂等） */
+  acceptSuggestion: (suggestionId: string) => void;
+  /** 拒绝建议：只改变建议状态，不动正文 */
+  rejectSuggestion: (suggestionId: string) => void;
 }
 
 const OP_LOG_CAP = 200;
 
 export function useEditor({ docId, userName }: UseEditorOptions): UseEditorReturn {
   const [text, setText] = useState('');
+  const [title, setTitle] = useState('');
+  const [refs, setRefs] = useState<Record<string, string | null>>({});
   const [rga, setRga] = useState<RGA | null>(null);
   const [remoteCursors, setRemoteCursors] = useState<Map<string, CursorInfo>>(new Map());
   const [connectedSites, setConnectedSites] = useState<Map<string, string>>(new Map());
@@ -58,8 +92,11 @@ export function useEditor({ docId, userName }: UseEditorOptions): UseEditorRetur
   const [opLog, setOpLog] = useState<OpLogEntry[]>([]);
   const [caret, setCaret] = useState<Caret | null>(null);
   const [stateHash, setStateHash] = useState('');
+  const [comments, setComments] = useState<CommentState[]>([]);
+  const [suggestions, setSuggestions] = useState<SuggestionState[]>([]);
 
   const rgaRef = useRef<RGA | null>(null);
+  const txmRef = useRef<TxManager | null>(null);
   const wsClientRef = useRef<WebSocketClient | null>(null);
   const storageRef = useRef<OfflineStorage | null>(null);
   const siteIdRef = useRef<string>('');
@@ -67,6 +104,7 @@ export function useEditor({ docId, userName }: UseEditorOptions): UseEditorRetur
   const caretTokenRef = useRef(0);
   const statusRef = useRef<ConnectionStatus>('disconnected');
   const cursorThrottleRef = useRef<number | null>(null);
+  const detailForRef = useRef<(env: OpEnvelope) => string>(() => '');
 
   useEffect(() => {
     const storage = new OfflineStorage(docId);
@@ -78,6 +116,9 @@ export function useEditor({ docId, userName }: UseEditorOptions): UseEditorRetur
     const engine = new RGA(siteId, docId);
     rgaRef.current = engine;
     setRga(engine);
+    // 事务管理器：主文档共享引擎，跨文档成员路由到对应引擎
+    const txm = new TxManager(siteId, (d) => (d === docId ? engine : new RGA(siteId, d)));
+    txmRef.current = txm;
 
     // 从本地快照恢复（含版本向量）；哈希损坏则丢弃
     const localSnapshot = storage.getSnapshot();
@@ -91,13 +132,42 @@ export function useEditor({ docId, userName }: UseEditorOptions): UseEditorRetur
     }
     setText(engine.getText());
     setStateHash(engine.getStateHash());
+    setComments(engine.listComments());
+    setSuggestions(engine.listSuggestions());
+
+    const detailFor = (env: OpEnvelope): string => {
+      const p = env.payload;
+      switch (p.type) {
+        case 'insert':
+          return p.char;
+        case 'delete':
+          return p.targetId;
+        case 'set_title':
+          return `标题:${p.title}`;
+        case 'set_ref':
+          return `引用:${p.refId}→${p.targetDoc ?? '∅'}`;
+        case 'tx_cancel':
+          return `取消事务:${p.txId}`;
+        case 'add_comment':
+          return `评论:${p.text}`;
+        case 'resolve_comment':
+          return `解决评论:${p.commentId}`;
+        case 'propose_suggestion':
+          return `建议→${p.replacement}`;
+        case 'accept_suggestion':
+          return `接受建议:${p.suggestionId}`;
+        case 'reject_suggestion':
+          return `拒绝建议:${p.suggestionId}`;
+      }
+    };
+    detailForRef.current = detailFor;
 
     const initialLog: OpLogEntry[] = storage.getPendingOps().map((op) => ({
       opId: op.opId,
       actorId: op.actorId,
       seq: op.seq,
       kind: op.payload.type,
-      detail: op.payload.type === 'insert' ? op.payload.char : op.payload.targetId,
+      detail: detailFor(op),
       status: 'unconfirmed' as OpLogStatus,
     }));
     setOpLog(initialLog.slice(-OP_LOG_CAP));
@@ -116,13 +186,39 @@ export function useEditor({ docId, userName }: UseEditorOptions): UseEditorRetur
       actorId: env.actorId,
       seq: env.seq,
       kind: env.payload.type,
-      detail: env.payload.type === 'insert' ? env.payload.char : env.payload.targetId,
+      detail: detailFor(env),
       status,
     });
 
     const persist = () => {
       storage.setSnapshot(engine.exportSnapshot());
       setStateHash(engine.getStateHash());
+    };
+
+    const refreshDocState = () => {
+      setText(engine.getText());
+      setTitle(engine.getTitle());
+      setRefs(engine.getRefs());
+      setComments(engine.listComments());
+      setSuggestions(engine.listSuggestions());
+      persist();
+    };
+
+    const routeStatusToLog = (s: RouteStatus): OpLogStatus =>
+      s === 'duplicate'
+        ? 'duplicate'
+        : s === 'applied' || s === 'tx_applied'
+          ? 'confirmed'
+          : 'pending';
+
+    const routeRemote = (env: OpEnvelope) => {
+      const result = txm.route(env);
+      upsertLog([logEntryFor(env, routeStatusToLog(result.status))]);
+      result.released.forEach((r) => {
+        if (r.env.opId !== env.opId) {
+          upsertLog([logEntryFor(r.env, r.effective ? 'confirmed' : 'duplicate')]);
+        }
+      });
     };
 
     const refreshCaret = () => {
@@ -161,29 +257,9 @@ export function useEditor({ docId, userName }: UseEditorOptions): UseEditorRetur
             unconfirmed.forEach((op) => engine.apply(op));
           }
 
-          const releasedAll: string[] = [];
-          data.ops.forEach((env) => {
-            const result = engine.applyRemote(env);
-            if (result.status === 'duplicate') {
-              upsertLog([logEntryFor(env, 'duplicate')]);
-            } else {
-              upsertLog([logEntryFor(env, result.status === 'pending' ? 'pending' : 'confirmed')]);
-            }
-            releasedAll.push(...result.released);
-          });
-          if (releasedAll.length > 0) {
-            upsertLog(
-              releasedAll.map((opId) => {
-                const env = data.ops.find((o) => o.opId === opId);
-                return env
-                  ? logEntryFor(env, 'confirmed')
-                  : { opId, actorId: '', seq: 0, kind: 'insert' as const, detail: '', status: 'confirmed' as OpLogStatus };
-              })
-            );
-          }
+          data.ops.forEach((env) => routeRemote(env));
 
-          setText(engine.getText());
-          persist();
+          refreshDocState();
           refreshCaret();
 
           const cursorMap = new Map<string, CursorInfo>();
@@ -199,17 +275,8 @@ export function useEditor({ docId, userName }: UseEditorOptions): UseEditorRetur
         },
 
         onOperation: (env) => {
-          const result = engine.applyRemote(env);
-          if (result.status === 'duplicate') {
-            upsertLog([logEntryFor(env, 'duplicate')]);
-          } else {
-            upsertLog([logEntryFor(env, result.status === 'pending' ? 'pending' : 'confirmed')]);
-            if (result.released.length > 1) {
-              upsertLog([logEntryFor(env, 'confirmed')]);
-            }
-          }
-          setText(engine.getText());
-          persist();
+          routeRemote(env);
+          refreshDocState();
           refreshCaret();
           wsClient.sendSync(engine.getVersion());
         },
@@ -365,6 +432,93 @@ export function useEditor({ docId, userName }: UseEditorOptions): UseEditorRetur
     setCaret({ pos: engine.cursorPosition(anchorIdRef.current), token: caretTokenRef.current });
   }, []);
 
+  /** 提交多文档原子事务：正文/标题/引用关系一次命令生效 */
+  const runTransaction = useCallback((recipe: (tx: TxBuilder) => void) => {
+    const txm = txmRef.current;
+    const engine = rgaRef.current;
+    const wsClient = wsClientRef.current;
+    const storage = storageRef.current;
+    if (!txm || !engine || !wsClient || !storage) return;
+
+    const builder = txm.beginTx();
+    recipe(builder);
+    if (builder.count === 0) return;
+
+    const envs = txm.commitLocal(builder);
+    storage.addPendingOps(envs);
+    setPendingOpsCount(storage.getPendingOps().length);
+    setOpLog((prev) => [
+      ...prev,
+      ...envs.map((env): OpLogEntry => ({
+        opId: env.opId,
+        actorId: env.actorId,
+        seq: env.seq,
+        kind: env.payload.type === 'delete' ? 'delete' : 'insert',
+        detail:
+          env.payload.type === 'insert'
+            ? env.payload.char
+            : env.payload.type === 'set_title'
+              ? `标题:${env.payload.title}`
+              : env.payload.type === 'set_ref'
+                ? `引用:${env.payload.refId}→${env.payload.targetDoc ?? '∅'}`
+                : env.payload.type === 'delete'
+                  ? env.payload.targetId
+                  : 'tx',
+        status: 'unconfirmed',
+      })),
+    ].slice(-OP_LOG_CAP));
+
+    if (statusRef.current === 'connected') {
+      envs.forEach((env) => wsClient.sendOperation(env));
+    }
+
+    const last = envs[envs.length - 1];
+    if (last.documentId === docId && last.payload.type === 'insert') {
+      anchorIdRef.current = last.payload.nodeId;
+    }
+    setText(engine.getText());
+    setTitle(engine.getTitle());
+    setRefs(engine.getRefs());
+    storage.setSnapshot(engine.exportSnapshot());
+    setStateHash(engine.getStateHash());
+    caretTokenRef.current++;
+    setCaret({ pos: engine.cursorPosition(anchorIdRef.current), token: caretTokenRef.current });
+  }, [docId]);
+
+  /** 取消事务：以取消标记替代成员发送（成员从未产生，状态无任何变化） */
+  const cancelTransaction = useCallback((recipe: (tx: TxBuilder) => void) => {
+    const txm = txmRef.current;
+    const engine = rgaRef.current;
+    const wsClient = wsClientRef.current;
+    const storage = storageRef.current;
+    if (!txm || !engine || !wsClient || !storage) return;
+
+    const builder = txm.beginTx();
+    recipe(builder);
+    if (builder.count === 0) return;
+
+    const marker = txm.commitCancelLocal(builder, docId);
+    storage.addPendingOps([marker]);
+    setPendingOpsCount(storage.getPendingOps().length);
+    setOpLog((prev) => [
+      ...prev,
+      {
+        opId: marker.opId,
+        actorId: marker.actorId,
+        seq: marker.seq,
+        kind: 'delete' as const,
+        detail: `取消事务:${builder.id}`,
+        status: 'unconfirmed' as OpLogStatus,
+      },
+    ].slice(-OP_LOG_CAP));
+
+    if (statusRef.current === 'connected') {
+      wsClient.sendOperation(marker);
+    }
+    storage.setSnapshot(engine.exportSnapshot());
+    setStateHash(engine.getStateHash());
+  }, [docId]);
+
   const sendCursorPosition = useCallback((position: number) => {
     const engine = rgaRef.current;
     const wsClient = wsClientRef.current;
@@ -382,6 +536,87 @@ export function useEditor({ docId, userName }: UseEditorOptions): UseEditorRetur
     }, 50);
   }, [userName]);
 
+  /**
+   * 评论/建议公共发送路径：登记未确认 + 时间线 + 发送 + 刷新。
+   * 本地操作已即时生效（含派生的评论/建议状态与锚点解析）。
+   */
+  const shipOps = useCallback((ops: (OpEnvelope | null)[]) => {
+    const envs = ops.filter((e): e is OpEnvelope => e !== null);
+    const engine = rgaRef.current;
+    const wsClient = wsClientRef.current;
+    const storage = storageRef.current;
+    if (!engine || !wsClient || !storage || envs.length === 0) return;
+
+    storage.addPendingOps(envs);
+    setPendingOpsCount(storage.getPendingOps().length);
+    setOpLog((prev) => [
+      ...prev,
+      ...envs.map((op): OpLogEntry => ({
+        opId: op.opId,
+        actorId: op.actorId,
+        seq: op.seq,
+        kind: op.payload.type,
+        detail: detailForRef.current(op),
+        status: 'unconfirmed',
+      })),
+    ].slice(-OP_LOG_CAP));
+
+    if (statusRef.current === 'connected') {
+      [...envs].sort((a, b) => a.seq - b.seq).forEach((op) => wsClient.sendOperation(op));
+    }
+
+    setText(engine.getText());
+    setComments(engine.listComments());
+    setSuggestions(engine.listSuggestions());
+    storage.setSnapshot(engine.exportSnapshot());
+    setStateHash(engine.getStateHash());
+  }, []);
+
+  /** 可见区间 [start, end) → 锚点端点元素 ID（端点删除后由 redirect/邻居确定性解析） */
+  const anchorsForRange = (start: number, end: number): [string | null, string | null] | null => {
+    const engine = rgaRef.current;
+    if (!engine) return null;
+    const visible = engine.getVisibleNodes();
+    if (visible.length === 0) return null;
+    const s = Math.max(0, Math.min(start, visible.length - 1));
+    const e = Math.max(s, Math.min(end - 1, visible.length - 1));
+    return [visible[s].id, visible[e].id];
+  };
+
+  const addComment = useCallback((start: number, end: number, text: string) => {
+    const engine = rgaRef.current;
+    if (!engine || !text.trim()) return;
+    const range = anchorsForRange(start, end);
+    if (!range) return;
+    shipOps([engine.localAddComment(range[0], range[1], text.trim())]);
+  }, [shipOps]);
+
+  const resolveComment = useCallback((commentId: string) => {
+    const engine = rgaRef.current;
+    if (!engine) return;
+    shipOps([engine.localResolveComment(commentId)]);
+  }, [shipOps]);
+
+  const proposeSuggestion = useCallback((start: number, end: number, replacement: string) => {
+    const engine = rgaRef.current;
+    if (!engine || !replacement) return;
+    const range = anchorsForRange(start, end);
+    if (!range) return;
+    shipOps([engine.localPropose(range[0], range[1], replacement)]);
+  }, [shipOps]);
+
+  const acceptSuggestion = useCallback((suggestionId: string) => {
+    const txm = txmRef.current;
+    if (!txm) return;
+    shipOps(txm.acceptSuggestionLocal(docId, suggestionId) ?? []);
+  }, [docId, shipOps]);
+
+  const rejectSuggestion = useCallback((suggestionId: string) => {
+    const engine = rgaRef.current;
+    if (!engine) return;
+    shipOps([engine.localReject(suggestionId)]);
+  }, [shipOps]);
+
   // 远端光标：锚定元素 ID → 本地位置（目标被删则确定性左移）
   const cursors = new Map<string, ResolvedCursor>();
   remoteCursors.forEach((cursor, siteId) => {
@@ -394,9 +629,13 @@ export function useEditor({ docId, userName }: UseEditorOptions): UseEditorRetur
 
   return {
     text,
+    title,
+    refs,
     rga,
     insertText,
     deleteRange,
+    runTransaction,
+    cancelTransaction,
     cursors,
     connectedSites,
     connectionStatus,
@@ -406,5 +645,12 @@ export function useEditor({ docId, userName }: UseEditorOptions): UseEditorRetur
     caret,
     siteId: siteIdRef.current,
     stateHash,
+    comments,
+    suggestions,
+    addComment,
+    resolveComment,
+    proposeSuggestion,
+    acceptSuggestion,
+    rejectSuggestion,
   };
 }

@@ -113,83 +113,53 @@ export class TxManager {
   }
 
   /**
-   * 组成但不应用事务成员（占用 seq）：用于"组成后取消"流程。
-   * 成员不进入引擎、不广播；insert 成员在同一文档内按 index 顺序链式锚定。
+   * 取消事务（以取消标记替代成员发送）：标记占用作者在主文档的下一个
+   * 连续 seq，成员从未产生（因此服务端确认水位保持连续）。
+   * 本地与副本均不产生任何成员效果。
    */
-  sealLocal(builder: TxBuilder): OpEnvelope[] {
-    const offsets = new Map<string, number>();
-    const lastInsert = new Map<string, string>();
-    const envs: OpEnvelope[] = [];
-    builder.intents.forEach((intent, index) => {
-      const engine = this.getEngine(intent.docId);
-      const seq = engine.getSeq() + (offsets.get(intent.docId) ?? 0) + 1;
-      offsets.set(intent.docId, (offsets.get(intent.docId) ?? 0) + 1);
-      const opId = `${this.actorId}:${seq}`;
-      let { payload, extraDeps = [] } = intent.make(engine);
-      if (payload.type === 'insert') {
-        const prev = lastInsert.get(intent.docId);
-        if (prev) {
-          payload = { ...payload, originLeft: prev };
-          extraDeps = [prev];
-        }
-        payload = { ...payload, nodeId: opId };
-        lastInsert.set(intent.docId, opId);
-      }
-      const deps = [...extraDeps];
-      if (seq > 1) deps.push(`${this.actorId}:${seq - 1}`);
-      envs.push({
-        documentId: intent.docId,
-        actorId: this.actorId,
-        seq,
-        opId,
-        deps,
-        payload,
-        tx: { id: builder.id, index, count: builder.intents.length },
-      });
-    });
-    return envs;
-  }
-
-  /**
-   * 取消事务（成员已组成但未传播）：发出取消标记替代成员，
-   * 本地与副本均不产生任何成员效果；标记 seq 接续成员之后，
-   * 后续操作继续使用连续 seq，不与成员冲突。
-   * 返回 { marker, members }：members 仅用于测试泄露/重放场景，正常不发送。
-   */
-  commitCancelLocal(builder: TxBuilder, primaryDocId: string): { marker: OpEnvelope; members: OpEnvelope[] } {
-    const members = this.sealLocal(builder);
+  commitCancelLocal(builder: TxBuilder, primaryDocId: string): OpEnvelope {
     const count = builder.intents.length;
     const rec = this.getOrCreateTx(builder.id, count);
-    members.forEach((env, i) => rec.members.set(i, env));
-
     const engine = this.getEngine(primaryDocId);
-    const seq = engine.getSeq() + (members.filter((e) => e.documentId === primaryDocId).length) + 1;
-    const opId = `${this.actorId}:${seq}`;
-    const marker: OpEnvelope = {
-      documentId: primaryDocId,
-      actorId: this.actorId,
-      seq,
-      opId,
-      deps: seq > 1 ? [`${this.actorId}:${seq - 1}`] : [],
-      payload: { type: 'tx_cancel', txId: builder.id },
-      tx: { id: builder.id, index: count, count, cancel: true },
-    };
+    const marker = engine.buildOp({ type: 'tx_cancel', txId: builder.id });
+    marker.tx = { id: builder.id, index: 0, count, cancel: true };
     rec.cancel = marker;
     rec.resolved = 'cancelled';
     this.cancelled.add(builder.id);
-
-    // 本地：成员 no-op 占位（保持版本向量连续），标记落位
-    members.forEach((env) => {
-      this.routed.add(envKey(env));
-      this.byId.set(envKey(env), env);
-      this.getEngine(env.documentId).applyResolved(env, false);
-      rec.appliedMembers.add(envKey(env));
-    });
     this.routed.add(envKey(marker));
     this.byId.set(envKey(marker), marker);
     engine.applyResolved(marker, false);
     rec.appliedMembers.add(envKey(marker));
-    return { marker, members };
+    return marker;
+  }
+
+  /**
+   * 接受建议：生成普通 CRDT 事务 [accept_op, ...deletes, ...inserts]。
+   * - 删除按元素 ID（幂等：并发/重复接受的删除是同一批 tombstone）
+   * - 替换文本使用跨客户端共享的确定性 nodeId（`accept/{suggestionId}:{i}`），
+   *   并发接受、重复接受、旧客户端接受在结构上不产生重复字符
+   * 仅当本地状态为 pending 时生成；否则返回 null。
+   */
+  acceptSuggestionLocal(docId: string, suggestionId: string): OpEnvelope[] | null {
+    const engine = this.getEngine(docId);
+    const s = engine.getSuggestion(suggestionId);
+    if (!s || engine.getSuggestionStatus(suggestionId) !== 'pending') return null;
+
+    const builder = this.beginTx();
+    builder.raw(docId, { type: 'accept_suggestion', suggestionId }, [suggestionId]);
+
+    // 删除区间内当前可见元素（倒序）
+    const targets = engine.visibleIdsInRange(s.anchorStart, s.anchorEnd).reverse();
+    targets.forEach((t) => builder.deleteById(docId, t));
+
+    // 插入替换文本：共享确定性 nodeId + 建议中记录的 leftOf 锚点
+    [...s.replacement].forEach((ch, i) => {
+      const nodeId = `accept/${suggestionId}:${i}`;
+      const originLeft = i === 0 ? s.leftOf : `accept/${suggestionId}:${i - 1}`;
+      builder.insertWithNodeId(docId, ch, originLeft, nodeId);
+    });
+
+    return this.commitLocal(builder);
   }
 
   // ------------------------------------------------------------------ 远端路由
@@ -306,15 +276,28 @@ export class TxManager {
     return env.deps.every((d) => engine.has(d));
   }
 
-  /** 应用解析的依赖检查：同事务更小 index 的成员视为将就绪 */
+  /**
+   * 应用解析的依赖检查：信封的 deps 永远指向同一文档内的操作
+   * （actor 前驱 / originLeft / targetId）；兄弟成员按文档分组判定，
+   * 跨文档的相同 opId 不得互相满足。
+   */
   private allMembersDepsReady(rec: TxRecord): boolean {
-    const siblingIds = new Set<string>();
-    for (const env of rec.members.values()) siblingIds.add(env.opId);
+    const siblingsByDoc = new Map<string, Set<string>>();
+    for (const env of rec.members.values()) {
+      let s = siblingsByDoc.get(env.documentId);
+      if (!s) {
+        s = new Set();
+        siblingsByDoc.set(env.documentId, s);
+      }
+      s.add(env.opId);
+      // insert 成员的 nodeId 也算兄弟（接受建议的共享确定性 nodeId 链）
+      if (env.payload.type === 'insert') s.add(env.payload.nodeId);
+    }
     for (const env of rec.members.values()) {
       const engine = this.getEngine(env.documentId);
+      const sibs = siblingsByDoc.get(env.documentId)!;
       for (const d of env.deps) {
-        if (engine.has(d)) continue;
-        if (siblingIds.has(d)) continue; // 同一事务内按 index 顺序原子应用
+        if (engine.has(d) || sibs.has(d)) continue;
         return false;
       }
     }
@@ -435,6 +418,36 @@ export class TxBuilder {
     this.intents.push({
       docId,
       make: () => ({ payload: { type: 'set_ref', refId, targetDoc } }),
+    });
+    return this;
+  }
+
+  /** 任意 payload 成员（评论/建议/接受等） */
+  raw(docId: string, payload: Payload, extraDeps: string[] = []): this {
+    this.intents.push({
+      docId,
+      make: () => ({ payload, extraDeps }),
+    });
+    return this;
+  }
+
+  /** 按元素 ID 删除 */
+  deleteById(docId: string, targetId: string): this {
+    this.intents.push({
+      docId,
+      make: () => ({ payload: { type: 'delete', targetId }, extraDeps: [targetId] }),
+    });
+    return this;
+  }
+
+  /** 指定 nodeId 的插入（接受建议的共享确定性节点 ID） */
+  insertWithNodeId(docId: string, char: string, originLeft: string | null, nodeId: string): this {
+    this.intents.push({
+      docId,
+      make: () => ({
+        payload: { type: 'insert', nodeId, char, originLeft },
+        extraDeps: originLeft ? [originLeft] : [],
+      }),
     });
     return this;
   }

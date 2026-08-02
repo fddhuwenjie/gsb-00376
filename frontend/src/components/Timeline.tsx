@@ -1,5 +1,5 @@
 import React, { useMemo } from 'react';
-import { OpLogEntry, OpLogStatus } from '../hooks/useEditor';
+import { OpLogEntry, OpLogKind, OpLogStatus } from '../hooks/useEditor';
 
 interface TimelineProps {
   opLog: OpLogEntry[];
@@ -12,6 +12,19 @@ const statusConfig: Record<OpLogStatus, { label: string; className: string }> = 
   confirmed: { label: '已确认', className: 'bg-green-100 text-green-800 border-green-300' },
   pending: { label: 'pending', className: 'bg-blue-100 text-blue-800 border-blue-300' },
   duplicate: { label: '去重', className: 'bg-gray-100 text-gray-500 border-gray-300' },
+};
+
+const kindLabels: Record<OpLogKind, string> = {
+  insert: '插入',
+  delete: '删除',
+  set_title: '标题',
+  set_ref: '引用',
+  tx_cancel: '取消',
+  add_comment: '评论',
+  resolve_comment: '解决评论',
+  propose_suggestion: '建议',
+  accept_suggestion: '接受建议',
+  reject_suggestion: '拒绝建议',
 };
 
 /**
@@ -67,9 +80,7 @@ export const Timeline: React.FC<TimelineProps> = ({ opLog, localSiteId, stateHas
               {recent.map((entry) => (
                 <tr key={entry.opId} className="border-b border-gray-50">
                   <td className="py-1 pr-2 font-mono text-gray-600">{entry.opId}</td>
-                  <td className="py-1 pr-2 text-gray-600">
-                    {entry.kind === 'insert' ? '插入' : '删除'}
-                  </td>
+                  <td className="py-1 pr-2 text-gray-600">{kindLabels[entry.kind]}</td>
                   <td className="py-1 pr-2 font-mono text-gray-800 max-w-[120px] truncate">
                     {entry.kind === 'insert' ? entry.detail : `→ ${entry.detail}`}
                   </td>

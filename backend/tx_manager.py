@@ -73,6 +73,25 @@ class TxBuilder:
         )
         return self
 
+    def raw(self, doc_id: str, payload: dict, extra_deps: Optional[list] = None) -> "TxBuilder":
+        self.intents.append((doc_id, lambda engine: (payload, list(extra_deps or []))))
+        return self
+
+    def delete_by_id(self, doc_id: str, target_id: str) -> "TxBuilder":
+        self.intents.append(
+            (doc_id, lambda engine: ({"type": "delete", "targetId": target_id}, [target_id]))
+        )
+        return self
+
+    def insert_with_node_id(self, doc_id: str, char: str, origin_left: Optional[str], node_id: str) -> "TxBuilder":
+        self.intents.append(
+            (doc_id, lambda engine: (
+                {"type": "insert", "nodeId": node_id, "char": char, "originLeft": origin_left},
+                [origin_left] if origin_left else [],
+            ))
+        )
+        return self
+
     @property
     def count(self) -> int:
         return len(self.intents)
@@ -125,75 +144,49 @@ class TxManager:
         rec.resolved = "applied"
         return envs
 
-    def seal_local(self, builder: TxBuilder) -> list[dict]:
-        """组成但不应用事务成员（占用 seq）：用于"组成后取消"流程。"""
-        offsets: dict[str, int] = {}
-        last_insert: dict[str, str] = {}
-        envs = []
-        for index, (doc_id, make) in enumerate(builder.intents):
-            engine = self.get_engine(doc_id)
-            seq = engine.get_seq() + offsets.get(doc_id, 0) + 1
-            offsets[doc_id] = offsets.get(doc_id, 0) + 1
-            op_id = make_op_id(self.actor_id, seq)
-            payload, extra_deps = make(engine)
-            payload = dict(payload)
-            if payload["type"] == "insert":
-                prev = last_insert.get(doc_id)
-                if prev:
-                    payload["originLeft"] = prev
-                    extra_deps = [prev]
-                payload["nodeId"] = op_id
-                last_insert[doc_id] = op_id
-            deps = list(extra_deps)
-            if seq > 1:
-                deps.append(make_op_id(self.actor_id, seq - 1))
-            envs.append({
-                "documentId": doc_id,
-                "actorId": self.actor_id,
-                "seq": seq,
-                "opId": op_id,
-                "deps": deps,
-                "payload": payload,
-                "tx": {"id": builder.id, "index": index, "count": builder.count},
-            })
-        return envs
-
-    def commit_cancel_local(self, builder: TxBuilder, primary_doc_id: str) -> tuple[dict, list[dict]]:
+    def commit_cancel_local(self, builder: TxBuilder, primary_doc_id: str) -> dict:
         """
-        取消事务（成员已组成但未传播）：发出取消标记替代成员。
-        标记 seq 接续成员之后；返回 (marker, members)，members 仅用于测试，正常不发送。
+        取消事务（以取消标记替代成员发送）：标记占用作者在主文档的下一个
+        连续 seq，成员从未产生（服务端确认水位保持连续）。
+        本地与副本均不产生任何成员效果。
         """
-        members = self.seal_local(builder)
         rec = self._get_or_create(builder.id, builder.count)
-        for i, env in enumerate(members):
-            rec.members[i] = env
-
         engine = self.get_engine(primary_doc_id)
-        seq = engine.get_seq() + len([e for e in members if e["documentId"] == primary_doc_id]) + 1
-        marker = {
-            "documentId": primary_doc_id,
-            "actorId": self.actor_id,
-            "seq": seq,
-            "opId": make_op_id(self.actor_id, seq),
-            "deps": [make_op_id(self.actor_id, seq - 1)] if seq > 1 else [],
-            "payload": {"type": "tx_cancel", "txId": builder.id},
-            "tx": {"id": builder.id, "index": builder.count, "count": builder.count, "cancel": True},
-        }
+        marker = engine.build_op({"type": "tx_cancel", "txId": builder.id})
+        marker["tx"] = {"id": builder.id, "index": 0, "count": builder.count, "cancel": True}
         rec.cancel = marker
         rec.resolved = "cancelled"
         self.cancelled.add(builder.id)
-
-        # 本地：成员 no-op 占位（保持版本向量连续），标记落位
-        for env in members:
-            self.routed.add(_env_key(env))
-            self.by_id[_env_key(env)] = env
-            self.get_engine(env["documentId"]).apply_resolved(env, False)
-            rec.applied_members.add(_env_key(env))
         self.routed.add(_env_key(marker))
         self.by_id[_env_key(marker)] = marker
         engine.apply_resolved(marker, False)
         rec.applied_members.add(_env_key(marker))
-        return marker, members
+        return marker
+
+    def accept_suggestion_local(self, doc_id: str, suggestion_id: str) -> Optional[list[dict]]:
+        """
+        接受建议：生成普通 CRDT 事务 [accept_op, ...deletes, ...inserts]。
+        替换文本使用跨客户端共享的确定性 nodeId（accept/{suggestionId}:{i}），
+        并发/重复/旧客户端接受不产生重复字符。仅 pending 时生成。
+        """
+        engine = self.get_engine(doc_id)
+        s = engine.get_suggestion(suggestion_id)
+        if s is None or engine.get_suggestion_status(suggestion_id) != "pending":
+            return None
+
+        builder = self.begin_tx()
+        builder.raw(doc_id, {"type": "accept_suggestion", "suggestionId": suggestion_id}, [suggestion_id])
+
+        targets = list(reversed(engine.visible_ids_in_range(s["anchorStart"], s["anchorEnd"])))
+        for t in targets:
+            builder.delete_by_id(doc_id, t)
+
+        for i, ch in enumerate(s["replacement"]):
+            node_id = f"accept/{suggestion_id}:{i}"
+            origin_left = s["leftOf"] if i == 0 else f"accept/{suggestion_id}:{i - 1}"
+            builder.insert_with_node_id(doc_id, ch, origin_left, node_id)
+
+        return self.commit_local(builder)
 
     # ------------------------------------------------------------------ 远端路由
 
@@ -279,11 +272,22 @@ class TxManager:
         return all(engine.has(d) for d in env["deps"])
 
     def _all_members_deps_ready(self, rec: TxRecord) -> bool:
-        sibling_ids = {e["opId"] for e in rec.members.values()}
+        """
+        信封的 deps 永远指向同一文档内的操作（actor 前驱 / originLeft /
+        targetId）；兄弟成员按文档分组判定，跨文档的相同 opId 不得互相满足。
+        """
+        siblings_by_doc: dict[str, set[str]] = {}
+        for e in rec.members.values():
+            sibs = siblings_by_doc.setdefault(e["documentId"], set())
+            sibs.add(e["opId"])
+            # insert 成员的 nodeId 也算兄弟（接受建议的共享确定性 nodeId 链）
+            if e["payload"]["type"] == "insert":
+                sibs.add(e["payload"]["nodeId"])
         for env in rec.members.values():
             engine = self.get_engine(env["documentId"])
+            sibs = siblings_by_doc[env["documentId"]]
             for d in env["deps"]:
-                if engine.has(d) or d in sibling_ids:
+                if engine.has(d) or d in sibs:
                     continue
                 return False
         return True

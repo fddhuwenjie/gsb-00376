@@ -11,6 +11,8 @@ interface EditorProps {
   localSiteId: string;
   /** 本地光标目标位置（由锚定元素 ID 解析；token 变化时应用） */
   caret: Caret | null;
+  /** 选区变化（可见位置 [start, end)，无选区时 start === end） */
+  onSelectionChange?: (start: number, end: number) => void;
   disabled?: boolean;
 }
 
@@ -37,6 +39,7 @@ export const Editor: React.FC<EditorProps> = ({
   cursors,
   localSiteId,
   caret,
+  onSelectionChange,
   disabled = false
 }) => {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -190,7 +193,8 @@ export const Editor: React.FC<EditorProps> = ({
   const handleSelect = useCallback(() => {
     if (!textareaRef.current || disabled) return;
     onCursorChange(textareaRef.current.selectionEnd);
-  }, [onCursorChange, disabled]);
+    onSelectionChange?.(textareaRef.current.selectionStart, textareaRef.current.selectionEnd);
+  }, [onCursorChange, onSelectionChange, disabled]);
 
   const handleKeyDown = useCallback((e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (disabled) return;

@@ -324,13 +324,22 @@ describe('哈希实现', () => {
       ['b:2', 'y', false, 'a:1'],
     ];
     const redirects = { 'a:9': null, 'b:7': 'a:1' };
-    const registers = { __title__: ['hi', 'a', 1] as [string, string, number], 'ref:r1': [null, 'b', 2] as [null, string, number] };
-    expect(canonicalString(version, nodes, redirects, registers)).toBe(
-      'a:1,b:2\na:1,120,1,;b:2,121,0,a:1\na:9>,b:7>a:1\n__title__>104.105@a:1,ref:r1>@b:2'
+    const registers = {
+      __title__: ['hi', 'a', 1] as [string, string, number],
+      'ref:r1': [null, 'b', 2] as [null, string, number],
+    };
+    const comments = { c1: ['n1', 'n2', 'hi', 'A', 'B', 3] as [string, string, string, string, string, number] };
+    const suggestions = {
+      s1: ['a', 'b', 'l', 'xy', 'A', 'B', 4, 'accepted'] as [string, string, string, string, string, string, number, string],
+    };
+    expect(canonicalString(version, nodes, redirects, registers, comments, suggestions)).toBe(
+      'a:1,b:2\na:1,120,1,;b:2,121,0,a:1\na:9>,b:7>a:1\n' +
+        '__title__>104.105@a:1,ref:r1>@b:2\nc1>n1,n2,104.105,A,B:3\n' +
+        's1>a,b,l,120.121,A,B:4,accepted'
     );
     // 与 backend/tests/test_engine.py::test_cross_language_canonical_hash 相同
-    expect(stateHash(version, nodes, redirects, registers)).toBe(
-      'e40dac6c9f799bd484737e559f9b10e216b03b81d1c818f19da6f7b642457a58'
+    expect(stateHash(version, nodes, redirects, registers, comments, suggestions)).toBe(
+      'ed3a2adcdc008faf9be787a403279a1f877b8eece473d2fb9ac3cc596ab177a0'
     );
   });
 });

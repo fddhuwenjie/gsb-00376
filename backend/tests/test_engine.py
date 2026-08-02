@@ -168,10 +168,14 @@ def test_cross_language_canonical_hash():
     nodes = [("a:1", "x", True, None), ("b:2", "y", False, "a:1")]
     redirects = {"a:9": None, "b:7": "a:1"}
     registers = {"__title__": ("hi", "a", 1), "ref:r1": (None, "b", 2)}
-    assert canonical_string(version, nodes, redirects, registers) == (
-        "a:1,b:2\na:1,120,1,;b:2,121,0,a:1\na:9>,b:7>a:1\n__title__>104.105@a:1,ref:r1>@b:2"
+    comments = {"c1": ["n1", "n2", "hi", "A", "B", 3]}
+    suggestions = {"s1": ["a", "b", "l", "xy", "A", "B", 4, "accepted"]}
+    assert canonical_string(version, nodes, redirects, registers, comments, suggestions) == (
+        "a:1,b:2\na:1,120,1,;b:2,121,0,a:1\na:9>,b:7>a:1\n"
+        "__title__>104.105@a:1,ref:r1>@b:2\nc1>n1,n2,104.105,A,B:3\n"
+        "s1>a,b,l,120.121,A,B:4,accepted"
     )
     assert (
-        state_hash(version, nodes, redirects, registers)
-        == "e40dac6c9f799bd484737e559f9b10e216b03b81d1c818f19da6f7b642457a58"
+        state_hash(version, nodes, redirects, registers, comments, suggestions)
+        == "ed3a2adcdc008faf9be787a403279a1f877b8eece473d2fb9ac3cc596ab177a0"
     )

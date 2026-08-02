@@ -58,6 +58,29 @@ def server(tmp_path_factory):
     thread.join(timeout=5)
 
 
+def _start_server(db_path, port):
+    os.environ["CRDT_DB_PATH"] = str(db_path)
+    import doc_state
+    doc_state.reset_states()
+    import uvicorn
+    from main import app
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    srv = uvicorn.Server(config)
+    thread = threading.Thread(target=srv.run, daemon=True)
+    thread.start()
+    for _ in range(200):
+        if srv.started:
+            break
+        time.sleep(0.05)
+    assert srv.started
+    return srv, thread, {"ws": f"ws://127.0.0.1:{port}", "http": f"http://127.0.0.1:{port}"}
+
+
+def _stop_server(srv, thread):
+    srv.should_exit = True
+    thread.join(timeout=5)
+
+
 def http_get(base: str, path: str) -> dict:
     with urllib.request.urlopen(base + path, timeout=5) as resp:
         return json.loads(resp.read())
@@ -475,5 +498,310 @@ def test_delete_before_insert_over_wire(server):
 
         await a.close()
         await b.close()
+
+    run(scenario())
+
+
+# ---------------------------------------------------------------------- 多文档事务
+
+def test_cross_doc_tx_atomic_over_wire(server):
+    """跨文档事务：部分投递不暴露半完成状态；齐备后各端原子生效。"""
+    async def scenario():
+        doc1, doc2 = "tx-atomic-1", "tx-atomic-2"
+        a = Client(server, doc1, "A")
+        b = Client(server, doc1, "B")
+        await a.connect()
+        await b.connect()
+        await a.connect_doc(doc2)
+        await b.connect_doc(doc2)
+
+        # A 提交跨文档事务：doc1 正文 + doc1 标题 + doc1 引用 + doc2 正文
+        builder = a.txm.begin_tx("tx-atomic-1#1")
+        builder.insert(doc1, "hi", 0).set_title(doc1, "标题").set_ref(doc1, "r1", doc2).insert(doc2, "back", 0)
+        envs = a.txm.commit_local(builder)
+        assert len(envs) == 8  # 2 插入 + 标题 + 引用 + 4 字符(back)
+
+        # 部分投递：只发 doc2 的成员（B 任何文档都不得看到事务效果）
+        doc2_members = [e for e in envs if e["documentId"] == doc2]
+        await a.send_ops(doc2_members)
+        await asyncio.sleep(0.5)
+        assert b.txm.get_engine(doc1).get_text() == ""
+        assert b.txm.get_engine(doc1).get_title() == ""
+        assert b.txm.get_engine(doc2).get_text() == ""
+        # 服务端状态同样不暴露半完成事务
+        s1 = http_get(server["http"], f"/api/docs/{doc1}")
+        s2 = http_get(server["http"], f"/api/docs/{doc2}")
+        assert s1["text"] == "" and s1["title"] == ""
+        assert s2["text"] == ""
+
+        # 投递其余成员 → 双端原子生效
+        rest = [e for e in envs if e["documentId"] == doc1]
+        await a.send_ops(rest)
+        await b.pump_until(lambda: b.txm.get_engine(doc2).get_text() == "back")
+        assert b.txm.get_engine(doc1).get_text() == "hi"
+        assert b.txm.get_engine(doc1).get_title() == "标题"
+        assert b.txm.get_engine(doc1).get_refs() == {"r1": doc2}
+        assert b.txm.get_tx_hash() == a.txm.get_tx_hash()
+        assert b.txm.get_doc_set_hash() == a.txm.get_doc_set_hash()
+
+        # 服务端收敛（哈希以服务端已解析状态为准）
+        s1 = http_get(server["http"], f"/api/docs/{doc1}")
+        s2 = http_get(server["http"], f"/api/docs/{doc2}")
+        assert s1["text"] == "hi" and s1["title"] == "标题"
+        assert s2["text"] == "back"
+        assert s1["hash"] == b.txm.get_engine(doc1).get_state_hash()
+        assert s2["hash"] == b.txm.get_engine(doc2).get_state_hash()
+
+        await a.close()
+        await b.close()
+
+    run(scenario())
+
+
+def test_tx_duplicate_acks_no_extra_chars(server):
+    """事务成员重复确认：重发成员 → duplicate ack，不产生额外字符。"""
+    async def scenario():
+        doc = "tx-dup"
+        a = Client(server, doc, "A")
+        b = Client(server, doc, "B")
+        await a.connect()
+        await b.connect()
+
+        builder = a.txm.begin_tx("tx-dup#1")
+        builder.insert(doc, "abc", 0).set_title(doc, "T")
+        envs = a.txm.commit_local(builder)
+        await a.send_ops(envs)
+        await a.pump_until(lambda: len(a.acks) >= 4)
+        assert all(ack["status"] == "ok" for ack in a.acks[:4])
+
+        # 整批重发（模拟重连重放）→ 全部 duplicate
+        await a.send_ops(envs)
+        await a.pump_until(lambda: len(a.acks) >= 8)
+        assert all(ack["status"] == "duplicate" for ack in a.acks[4:8])
+
+        await b.pump_until(lambda: b.engine.get_text() == "abc")
+        assert len(b.engine.get_all_nodes()) == 3
+        assert b.engine.get_title() == "T"
+        assert b.txm.get_tx_hash() == a.txm.get_tx_hash()
+
+        await a.close()
+        await b.close()
+
+    run(scenario())
+
+
+def test_tx_cancel_over_wire(server):
+    """事务取消：只发取消标记；泄露成员被 no-op，各端哈希一致。"""
+    async def scenario():
+        doc = "tx-cancel"
+        a = Client(server, doc, "A")
+        b = Client(server, doc, "B")
+        await a.connect()
+        await b.connect()
+
+        builder = a.txm.begin_tx("tx-cancel#1")
+        builder.insert(doc, "xyz", 0).set_title(doc, "cancelled")
+        marker = a.txm.commit_cancel_local(builder, doc)
+
+        await a.send_op(marker)
+        await a.pump_until(lambda: len(a.acks) == 1 and a.acks[0]["status"] == "ok")
+        await b.pump_until(lambda: b.txm.get_tx_status("tx-cancel#1") == "cancelled")
+        assert b.engine.get_text() == ""
+        assert b.engine.get_title() == ""
+
+        # 取消标记重发 → duplicate ack，状态不变
+        await a.send_op(marker)
+        await a.pump_until(lambda: len(a.acks) >= 2)
+        assert a.acks[1]["status"] == "duplicate"
+        await asyncio.sleep(0.3)
+        assert b.engine.get_text() == ""
+
+        # 作者继续新事务：seq 连续，副本照常收敛
+        envs2 = a.txm.commit_local(a.txm.begin_tx("tx-cancel#2").insert(doc, "ok", 0))
+        await a.send_ops(envs2)
+        await b.pump_until(lambda: b.engine.get_text() == "ok")
+        assert b.txm.get_doc_set_hash() == a.txm.get_doc_set_hash()
+        assert b.txm.get_tx_hash() == a.txm.get_tx_hash()
+
+        state = http_get(server["http"], f"/api/docs/{doc}")
+        assert state["text"] == "ok"
+
+        await a.close()
+        await b.close()
+
+    run(scenario())
+
+
+def test_suggestion_accept_over_wire(server):
+    """三客户端：建议与并发接受 over wire；正文不重复修改；状态与哈希收敛。"""
+    async def scenario():
+        doc = "proto-suggest"
+        a = Client(server, doc, "A")
+        b = Client(server, doc, "B")
+        c = Client(server, doc, "C")
+        await a.connect()
+        await b.connect()
+        await c.connect()
+
+        for i, ch in enumerate("the quick brown fox"):
+            await a.local_insert(ch, i)
+        await b.pump_until(lambda: b.engine.get_text() == "the quick brown fox")
+        await c.pump_until(lambda: c.engine.get_text() == "the quick brown fox")
+
+        # A 提出 quick → slow 建议
+        visible = a.engine.get_visible_nodes()
+        sug = a.engine.local_propose(visible[4]["id"], visible[8]["id"], "slow")
+        await a.send_op(sug)
+        sid = sug["payload"]["suggestionId"]
+        await b.pump_until(lambda: b.engine.get_suggestion(sid) is not None)
+        await c.pump_until(lambda: c.engine.get_suggestion(sid) is not None)
+
+        # B 与 C 并发接受（互不可见）
+        acc_b = b.txm.accept_suggestion_local(doc, sid)
+        acc_c = c.txm.accept_suggestion_local(doc, sid)
+        assert acc_b and acc_c
+        await b.send_ops(acc_b)
+        await c.send_ops(acc_c)
+
+        # 三方收敛：'slow' 只出现一次，状态 accepted，哈希一致。
+        # 注意：接受方本地提交后文本立即正确，但对端并发接受成员可能仍在途，
+        # 必须等两份接受事务全部成员到达（版本向量齐备）后哈希才可比较。
+        accept_ids = [op["opId"] for op in acc_b + acc_c]
+        for client in (a, b, c):
+            await client.pump_until(
+                lambda cl=client: all(cl.engine.has(i) for i in accept_ids)
+            )
+            assert client.engine.get_text() == "the slow brown fox"
+        for client in (a, b, c):
+            assert client.engine.get_suggestion_state(sid)["status"] == "accepted"
+        assert a.engine.get_state_hash() == b.engine.get_state_hash()
+        assert b.engine.get_state_hash() == c.engine.get_state_hash()
+
+        # 服务端收敛：文本、建议状态、哈希
+        state = http_get(server["http"], f"/api/docs/{doc}")
+        assert state["text"] == "the slow brown fox"
+        assert state["hash"] == a.engine.get_state_hash()
+        assert state["suggestions"][0]["status"] == "accepted"
+
+        # B 重放其接受事务 → duplicate ack，正文不变
+        await b.send_ops(acc_b)
+        await b.pump_until(lambda: len(b.acks) >= 2 * len(acc_b))
+        assert all(ack["status"] == "duplicate" for ack in b.acks[len(acc_b):])
+        state = http_get(server["http"], f"/api/docs/{doc}")
+        assert state["text"] == "the slow brown fox"
+
+        await a.close()
+        await b.close()
+        await c.close()
+
+    run(scenario())
+
+
+def test_comment_anchor_and_orphaned_over_wire(server):
+    """评论锚点 over wire：区间删除后各端一致得出 orphaned。"""
+    async def scenario():
+        doc = "proto-comment"
+        a = Client(server, doc, "A")
+        b = Client(server, doc, "B")
+        await a.connect()
+        await b.connect()
+
+        for i, ch in enumerate("abcdef"):
+            await a.local_insert(ch, i)
+        await b.pump_until(lambda: b.engine.get_text() == "abcdef")
+
+        visible = a.engine.get_visible_nodes()
+        comment = a.engine.local_add_comment(visible[1]["id"], visible[3]["id"], "评论")
+        cid = comment["payload"]["commentId"]
+        await a.send_op(comment)
+        await b.pump_until(lambda: b.engine.get_comment_state(cid) is not None)
+        assert b.engine.get_comment_state(cid)["status"] == "open"
+        assert b.engine.get_comment_state(cid)["quote"] == "bcd"
+
+        # 删除区间 → orphaned（B 与 服务端一致）
+        for _ in range(3):
+            await a.local_delete(1)
+        await b.pump_until(lambda: b.engine.get_comment_state(cid)["status"] == "orphaned")
+        state = http_get(server["http"], f"/api/docs/{doc}")
+        assert state["comments"][0]["status"] == "orphaned"
+        assert state["hash"] == a.engine.get_state_hash()
+        assert state["hash"] == b.engine.get_state_hash()
+
+        await a.close()
+        await b.close()
+
+    run(scenario())
+
+
+def test_server_restart_mid_tx(server, tmp_path):
+    """
+    服务重启：事务部分成员已入库时重启，
+    重启后不暴露半完成状态；剩余成员到达后正常解析；
+    已确认水位不丢（重复成员按 duplicate 去重）。
+    """
+    async def scenario():
+        doc1, doc2 = "tx-restart-1", "tx-restart-2"
+        db = tmp_path / "restart.db"
+
+        srv1, t1, urls1 = _start_server(db, free_port())
+        try:
+            a = Client(urls1, doc1, "A")
+            await a.connect()
+            await a.connect_doc(doc2)
+
+            builder = a.txm.begin_tx("tx-restart#1")
+            builder.insert(doc1, "hi", 0).set_title(doc1, "标题").insert(doc2, "back", 0)
+            envs = a.txm.commit_local(builder)
+
+            # 只发 doc1 的成员并等 ack（确保入库）
+            doc1_members = [e for e in envs if e["documentId"] == doc1]
+            await a.send_ops(doc1_members)
+            await a.pump_until(lambda: len(a.acks) >= len(doc1_members))
+
+            s1 = http_get(urls1["http"], f"/api/docs/{doc1}")
+            assert s1["text"] == "" and s1["title"] == ""  # 未解析
+        finally:
+            await a.close()
+            _stop_server(srv1, t1)
+
+        # 重启：同一 DB
+        srv2, t2, urls2 = _start_server(db, free_port())
+        try:
+            s1 = http_get(urls2["http"], f"/api/docs/{doc1}")
+            assert s1["text"] == "" and s1["title"] == ""  # 重启后仍不暴露半完成状态
+            assert s1["watermarks"] == {"A": 3}  # 水位已持久化（2 插入 + 1 标题）
+
+            # 剩余成员到达 → 事务解析
+            a2 = Client(urls2, doc1, "A")
+            a2.txm = a.txm  # 延续本地状态（含未发送成员）
+            await a2.connect()
+            await a2.connect_doc(doc2)
+            rest = [e for e in envs if e["documentId"] == doc2]
+            await a2.send_ops(rest)
+            await a2.pump_until(lambda: len(a2.acks) >= len(rest))
+
+            s1 = http_get(urls2["http"], f"/api/docs/{doc1}")
+            s2 = http_get(urls2["http"], f"/api/docs/{doc2}")
+            assert s1["text"] == "hi" and s1["title"] == "标题"
+            assert s2["text"] == "back"
+            assert s1["hash"] == a.txm.get_engine(doc1).get_state_hash()
+
+            # 重发已入库成员 → duplicate
+            await a2.send_ops(doc1_members)
+            await a2.pump_until(lambda: len(a2.acks) >= len(rest) + len(doc1_members))
+            assert all(ack["status"] == "duplicate" for ack in a2.acks[len(rest):])
+
+            # 新客户端取得一致状态
+            c = Client(urls2, doc1, "C")
+            await c.connect()
+            await c.connect_doc(doc2)
+            assert c.txm.get_engine(doc1).get_text() == "hi"
+            assert c.txm.get_engine(doc1).get_title() == "标题"
+            assert c.txm.get_engine(doc2).get_text() == "back"
+            assert c.txm.get_doc_set_hash() == a.txm.get_doc_set_hash()
+            await c.close()
+            await a2.close()
+        finally:
+            _stop_server(srv2, t2)
 
     run(scenario())

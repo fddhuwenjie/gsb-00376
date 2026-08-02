@@ -40,12 +40,18 @@ async def init_db():
                 seq INTEGER NOT NULL,
                 deps TEXT NOT NULL DEFAULT '[]',
                 payload TEXT NOT NULL,
+                tx TEXT,
                 timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (doc_id) REFERENCES documents(id),
                 UNIQUE(doc_id, op_id),
                 UNIQUE(doc_id, actor_id, seq)
             )
         """)
+        # 旧库迁移：补 tx 列（事务成员身份必须随操作持久化）
+        try:
+            await db.execute("ALTER TABLE operations ADD COLUMN tx TEXT")
+        except Exception:
+            pass
         await db.execute("""
             CREATE TABLE IF NOT EXISTS watermarks (
                 doc_id TEXT NOT NULL,
@@ -120,7 +126,7 @@ async def get_or_create_doc(doc_id: str) -> str:
 # ------------------------------------------------------------------ 操作信封
 
 def _row_to_envelope(doc_id: str, row) -> dict:
-    return {
+    env = {
         "documentId": doc_id,
         "actorId": row["actor_id"],
         "seq": row["seq"],
@@ -128,14 +134,17 @@ def _row_to_envelope(doc_id: str, row) -> dict:
         "deps": json.loads(row["deps"]),
         "payload": json.loads(row["payload"]),
     }
+    if row["tx"]:
+        env["tx"] = json.loads(row["tx"])
+    return env
 
 
 async def store_operation(doc_id: str, env: dict) -> None:
     """存储操作信封；op_id 重复时抛出 IntegrityError（全局去重）。"""
     async with aiosqlite.connect(_db_path()) as db:
         await db.execute(
-            """INSERT INTO operations (doc_id, op_id, actor_id, seq, deps, payload)
-               VALUES (?, ?, ?, ?, ?, ?)""",
+            """INSERT INTO operations (doc_id, op_id, actor_id, seq, deps, payload, tx)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
             (
                 doc_id,
                 env["opId"],
@@ -143,6 +152,7 @@ async def store_operation(doc_id: str, env: dict) -> None:
                 env["seq"],
                 json.dumps(env["deps"]),
                 json.dumps(env["payload"], ensure_ascii=False),
+                json.dumps(env.get("tx")) if env.get("tx") else None,
             ),
         )
         await db.execute(
@@ -156,7 +166,7 @@ async def get_all_operations(doc_id: str) -> List[dict]:
     async with aiosqlite.connect(_db_path()) as db:
         db.row_factory = aiosqlite.Row
         async with db.execute(
-            "SELECT op_id, actor_id, seq, deps, payload FROM operations WHERE doc_id = ? ORDER BY actor_id, seq",
+            "SELECT op_id, actor_id, seq, deps, payload, tx FROM operations WHERE doc_id = ? ORDER BY actor_id, seq",
             (doc_id,),
         ) as cursor:
             rows = await cursor.fetchall()
@@ -168,7 +178,7 @@ async def get_operations_above(doc_id: str, vector: dict) -> List[dict]:
     async with aiosqlite.connect(_db_path()) as db:
         db.row_factory = aiosqlite.Row
         async with db.execute(
-            "SELECT op_id, actor_id, seq, deps, payload FROM operations WHERE doc_id = ? ORDER BY actor_id, seq",
+            "SELECT op_id, actor_id, seq, deps, payload, tx FROM operations WHERE doc_id = ? ORDER BY actor_id, seq",
             (doc_id,),
         ) as cursor:
             rows = await cursor.fetchall()

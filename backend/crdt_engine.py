@@ -34,11 +34,17 @@ def compare_ids(a: str, b: str) -> int:
     return (seq_a > seq_b) - (seq_a < seq_b)
 
 
+def _encode_text(s: Optional[str]) -> str:
+    return "" if s is None else ".".join(str(ord(c)) for c in s)
+
+
 def canonical_string(
     version: dict[str, int],
     nodes: list[tuple[str, str, bool, Optional[str]]],
     redirects: Optional[dict[str, Optional[str]]] = None,
     registers: Optional[dict[str, tuple]] = None,
+    comments: Optional[dict] = None,
+    suggestions: Optional[dict] = None,
 ) -> str:
     """规范化串：字符以码点数值表示，保证与 TS 实现逐字节一致。"""
     vv_part = ",".join(f"{a}:{version[a]}" for a in sorted(version))
@@ -50,10 +56,18 @@ def canonical_string(
         f"{k}>{(redirects or {}).get(k) or ''}" for k in sorted(redirects or {})
     )
     register_part = ",".join(
-        f"{k}>{'.'.join(str(ord(c)) for c in v[0]) if v[0] is not None else ''}@{v[1]}:{v[2]}"
+        f"{k}>{_encode_text(v[0])}@{v[1]}:{v[2]}"
         for k, v in sorted((registers or {}).items())
     )
-    return f"{vv_part}\n{nodes_part}\n{redirect_part}\n{register_part}"
+    comment_part = ",".join(
+        f"{k}>{v[0] or ''},{v[1] or ''},{_encode_text(v[2])},{v[3]},{v[4]}:{v[5]}"
+        for k, v in sorted((comments or {}).items())
+    )
+    suggestion_part = ",".join(
+        f"{k}>{v[0] or ''},{v[1] or ''},{v[2] or ''},{_encode_text(v[3])},{v[4]},{v[5]}:{v[6]},{v[7]}"
+        for k, v in sorted((suggestions or {}).items())
+    )
+    return f"{vv_part}\n{nodes_part}\n{redirect_part}\n{register_part}\n{comment_part}\n{suggestion_part}"
 
 
 def state_hash(
@@ -61,9 +75,11 @@ def state_hash(
     nodes: list[tuple[str, str, bool, Optional[str]]],
     redirects: Optional[dict[str, Optional[str]]] = None,
     registers: Optional[dict[str, tuple]] = None,
+    comments: Optional[dict] = None,
+    suggestions: Optional[dict] = None,
 ) -> str:
     return hashlib.sha256(
-        canonical_string(version, nodes, redirects, registers).encode("utf-8")
+        canonical_string(version, nodes, redirects, registers, comments, suggestions).encode("utf-8")
     ).hexdigest()
 
 
@@ -82,6 +98,13 @@ class RgaEngine:
         self.redirects: dict[str, Optional[str]] = {}
         # 文档级寄存器（标题、引用等）：key -> (value, actor_id, seq)，LWW
         self.registers: dict[str, tuple] = {}
+        # 评论：comment_id（= opId）→ dict
+        self.comments: dict[str, dict] = {}
+        # 建议：suggestion_id（= opId）→ dict
+        self.suggestions: dict[str, dict] = {}
+        # 接受/反对事件：suggestion_id → (actor_id, seq)
+        self.accepts: dict[str, tuple] = {}
+        self.rejects: dict[str, tuple] = {}
 
     # ------------------------------------------------------------------ 读取
 
@@ -92,11 +115,12 @@ class RgaEngine:
         return dict(self.version)
 
     def has(self, op_id: str) -> bool:
-        """opId 已解析（seen 或被版本向量水位覆盖）。"""
-        if op_id in self.seen:
+        """opId/元素 ID 已解析（seen、版本向量水位覆盖，或元素已存在）。"""
+        if op_id in self.seen or op_id in self.nodes:
             return True
         actor, seq = parse_op_id(op_id)
-        return seq <= self.version.get(actor, 0)
+        # 版本向量只覆盖 seq >= 1（seq=0 的共享节点 id 不得被水位误判为已覆盖）
+        return seq >= 1 and seq <= self.version.get(actor, 0)
 
     def get_all_nodes(self) -> list[dict]:
         out = []
@@ -120,7 +144,14 @@ class RgaEngine:
             (n["id"], n["char"], n["visible"], n["origin_left"])
             for n in self.get_all_nodes()
         ]
-        return state_hash(self.get_version(), nodes, dict(self.redirects), dict(self.registers))
+        return state_hash(
+            self.get_version(),
+            nodes,
+            dict(self.redirects),
+            dict(self.registers),
+            self.get_comment_entries(),
+            self.get_suggestion_entries(),
+        )
 
     # ------------------------------------------------------------------ 本地操作
 
@@ -188,7 +219,7 @@ class RgaEngine:
         deps = list(extra_deps or [])
         if seq > 1:
             deps.append(make_op_id(self.actor_id, seq - 1))
-        if payload["type"] == "insert":
+        if payload["type"] == "insert" and not payload.get("nodeId"):
             payload = {**payload, "nodeId": op_id}
         return {
             "documentId": self.document_id,
@@ -215,6 +246,199 @@ class RgaEngine:
 
     def get_refs(self) -> dict[str, Optional[str]]:
         return {k[4:]: v[0] for k, v in self.registers.items() if k.startswith("ref:")}
+
+    # ------------------------------------------------------------------ 评论与建议
+
+    def local_add_comment(self, anchor_start: Optional[str], anchor_end: Optional[str], text: str) -> dict:
+        seq = self.get_seq() + 1
+        comment_id = make_op_id(self.actor_id, seq)
+        deps = [x for x in (anchor_start, anchor_end) if x]
+        env = self.build_op(
+            {"type": "add_comment", "commentId": comment_id, "anchorStart": anchor_start,
+             "anchorEnd": anchor_end, "text": text},
+            deps,
+        )
+        self.apply(env)
+        return env
+
+    def local_resolve_comment(self, comment_id: str) -> Optional[dict]:
+        if comment_id not in self.comments:
+            return None
+        env = self.build_op({"type": "resolve_comment", "commentId": comment_id}, [comment_id])
+        self.apply(env)
+        return env
+
+    def local_propose(self, anchor_start: Optional[str], anchor_end: Optional[str], replacement: str) -> dict:
+        seq = self.get_seq() + 1
+        suggestion_id = make_op_id(self.actor_id, seq)
+        # leftOf：anchorStart 在链表中的直接前驱（含 tombstone）
+        left_of = None
+        if anchor_start is not None:
+            cur = self.head
+            prev = None
+            while cur is not None:
+                if cur == anchor_start:
+                    left_of = prev
+                    break
+                prev = cur
+                cur = self.succ.get(cur)
+        deps = [x for x in (anchor_start, anchor_end) if x]
+        env = self.build_op(
+            {"type": "propose_suggestion", "suggestionId": suggestion_id,
+             "anchorStart": anchor_start, "anchorEnd": anchor_end,
+             "leftOf": left_of, "replacement": replacement},
+            deps,
+        )
+        self.apply(env)
+        return env
+
+    def local_reject(self, suggestion_id: str) -> Optional[dict]:
+        if suggestion_id not in self.suggestions:
+            return None
+        env = self.build_op({"type": "reject_suggestion", "suggestionId": suggestion_id}, [suggestion_id])
+        self.apply(env)
+        return env
+
+    def get_suggestion(self, suggestion_id: str) -> Optional[dict]:
+        return self.suggestions.get(suggestion_id)
+
+    def visible_ids_in_range(self, anchor_start: Optional[str], anchor_end: Optional[str]) -> list[str]:
+        out = []
+        cur = self.head
+        in_range = anchor_start is None
+        while cur is not None:
+            node = self.nodes.get(cur)
+            if node is None:
+                break
+            if cur == anchor_start:
+                in_range = True
+            if in_range and node["visible"]:
+                out.append(cur)
+            if cur == anchor_end:
+                break
+            cur = self.succ.get(cur)
+        return out
+
+    def _resolve_anchor_range(self, anchor_start: Optional[str], anchor_end: Optional[str]) -> dict:
+        all_nodes = self.get_all_nodes()
+        visible_idx = []
+        total = 0
+        for n in all_nodes:
+            if n["visible"]:
+                visible_idx.append(total)
+                total += 1
+            else:
+                visible_idx.append(-1)
+
+        def position_of(nid, fallback, is_start):
+            if nid is None:
+                return fallback
+            if nid in self.nodes:
+                return next(i for i, n in enumerate(all_nodes) if n["id"] == nid)
+            r = self._resolve_left(nid)
+            if r is None:
+                return fallback
+            idx = next(i for i, n in enumerate(all_nodes) if n["id"] == r)
+            return idx + 1 if is_start else idx
+
+        def is_deleted(nid):
+            if nid is None:
+                return False
+            if nid in self.nodes:
+                return not self.nodes[nid]["visible"]
+            return nid in self.redirects
+
+        start_idx = position_of(anchor_start, 0, True)
+        end_idx = position_of(anchor_end, len(all_nodes) - 1, False)
+        start_pos = total
+        for i in range(max(0, start_idx), len(all_nodes)):
+            if visible_idx[i] >= 0:
+                start_pos = visible_idx[i]
+                break
+        end_pos = 0
+        for i in range(min(end_idx, len(all_nodes) - 1), -1, -1):
+            if visible_idx[i] >= 0:
+                end_pos = visible_idx[i] + 1
+                break
+        return {
+            "startPos": start_pos,
+            "endPos": end_pos,
+            "empty": start_pos >= end_pos,
+            "anchorsDeleted": is_deleted(anchor_start) or is_deleted(anchor_end),
+        }
+
+    def get_comment_state(self, comment_id: str) -> Optional[dict]:
+        c = self.comments.get(comment_id)
+        if c is None:
+            return None
+        r = self._resolve_anchor_range(c["anchorStart"], c["anchorEnd"])
+        if c["resolvedBy"]:
+            status = "resolved"
+        elif r["empty"] and r["anchorsDeleted"]:
+            status = "orphaned"
+        else:
+            status = "open"
+        end_pos = max(r["startPos"], r["endPos"])
+        return {
+            "commentId": comment_id,
+            "anchorStart": c["anchorStart"],
+            "anchorEnd": c["anchorEnd"],
+            "text": c["text"],
+            "authorId": c["authorId"],
+            "status": status,
+            "startPos": r["startPos"],
+            "endPos": end_pos,
+            "quote": self.get_text()[r["startPos"]:end_pos],
+        }
+
+    def list_comments(self) -> list[dict]:
+        return [s for s in (self.get_comment_state(cid) for cid in sorted(self.comments)) if s]
+
+    def get_suggestion_status(self, suggestion_id: str) -> str:
+        acc = self.accepts.get(suggestion_id)
+        rej = self.rejects.get(suggestion_id)
+        if not acc and not rej:
+            return "pending"
+        if acc and (not rej or (acc[0], acc[1]) >= (rej[0], rej[1])):
+            return "accepted"
+        return "rejected"
+
+    def get_suggestion_state(self, suggestion_id: str) -> Optional[dict]:
+        s = self.suggestions.get(suggestion_id)
+        if s is None:
+            return None
+        r = self._resolve_anchor_range(s["anchorStart"], s["anchorEnd"])
+        end_pos = max(r["startPos"], r["endPos"])
+        return {
+            "suggestionId": suggestion_id,
+            "anchorStart": s["anchorStart"],
+            "anchorEnd": s["anchorEnd"],
+            "leftOf": s["leftOf"],
+            "replacement": s["replacement"],
+            "authorId": s["authorId"],
+            "status": self.get_suggestion_status(suggestion_id),
+            "startPos": r["startPos"],
+            "endPos": end_pos,
+            "quote": self.get_text()[r["startPos"]:end_pos],
+        }
+
+    def list_suggestions(self) -> list[dict]:
+        return [s for s in (self.get_suggestion_state(sid) for sid in sorted(self.suggestions)) if s]
+
+    def get_comment_entries(self) -> dict:
+        return {
+            cid: [c["anchorStart"], c["anchorEnd"], c["text"], c["authorId"],
+                  (c["resolvedBy"] or ("", 0))[0], (c["resolvedBy"] or ("", 0))[1]]
+            for cid, c in self.comments.items()
+        }
+
+    def get_suggestion_entries(self) -> dict:
+        out = {}
+        for sid, s in self.suggestions.items():
+            status = self.get_suggestion_status(sid)
+            by = self.accepts.get(sid) if status == "accepted" else self.rejects.get(sid) if status == "rejected" else ("", 0)
+            out[sid] = [s["anchorStart"], s["anchorEnd"], s["leftOf"], s["replacement"], s["authorId"], by[0], by[1], status]
+        return out
 
     # ------------------------------------------------------------------ 应用
 
@@ -309,7 +533,43 @@ class RgaEngine:
             self._set_register_lww("__title__", payload["title"], env["actorId"], env["seq"])
         elif ptype == "set_ref":
             self._set_register_lww(f"ref:{payload['refId']}", payload.get("targetDoc"), env["actorId"], env["seq"])
+        elif ptype == "add_comment":
+            cid = payload["commentId"]
+            if cid not in self.comments:
+                self.comments[cid] = {
+                    "anchorStart": payload.get("anchorStart"),
+                    "anchorEnd": payload.get("anchorEnd"),
+                    "text": payload["text"],
+                    "authorId": env["actorId"],
+                    "resolvedBy": None,
+                }
+        elif ptype == "resolve_comment":
+            c = self.comments.get(payload["commentId"])
+            if c is not None:
+                c["resolvedBy"] = self._max_actor_seq(c["resolvedBy"], (env["actorId"], env["seq"]))
+        elif ptype == "propose_suggestion":
+            sid = payload["suggestionId"]
+            if sid not in self.suggestions:
+                self.suggestions[sid] = {
+                    "anchorStart": payload.get("anchorStart"),
+                    "anchorEnd": payload.get("anchorEnd"),
+                    "leftOf": payload.get("leftOf"),
+                    "replacement": payload["replacement"],
+                    "authorId": env["actorId"],
+                }
+        elif ptype == "accept_suggestion":
+            sid = payload["suggestionId"]
+            self.accepts[sid] = self._max_actor_seq(self.accepts.get(sid), (env["actorId"], env["seq"]))
+        elif ptype == "reject_suggestion":
+            sid = payload["suggestionId"]
+            self.rejects[sid] = self._max_actor_seq(self.rejects.get(sid), (env["actorId"], env["seq"]))
         # tx_cancel：引擎层无效果（由 TxManager 处理成员 no-op）
+
+    @staticmethod
+    def _max_actor_seq(cur: Optional[tuple], nxt: tuple) -> tuple:
+        if cur is None or (nxt[0], nxt[1]) > (cur[0], cur[1]):
+            return nxt
+        return cur
 
     # ------------------------------------------------------------------ 光标锚定
 
@@ -348,17 +608,23 @@ class RgaEngine:
         ]
         redirects = dict(self.redirects)
         registers = {k: [v[0], v[1], v[2]] for k, v in self.registers.items()}
+        comments = self.get_comment_entries()
+        suggestions = self.get_suggestion_entries()
         return {
             "documentId": self.document_id,
             "version": version,
             "nodes": nodes,
             "redirects": redirects,
             "registers": registers,
+            "comments": comments,
+            "suggestions": suggestions,
             "hash": state_hash(
                 version,
                 [tuple(n) for n in nodes],
                 redirects,
                 {k: tuple(v) for k, v in registers.items()},
+                comments,
+                suggestions,
             ),
         }
 
@@ -366,8 +632,10 @@ class RgaEngine:
         version = dict(snapshot["version"])
         redirects = dict(snapshot.get("redirects") or {})
         registers = {k: tuple(v) for k, v in (snapshot.get("registers") or {}).items()}
+        comments = {k: list(v) for k, v in (snapshot.get("comments") or {}).items()}
+        suggestions = {k: list(v) for k, v in (snapshot.get("suggestions") or {}).items()}
         nodes = [tuple(n) for n in snapshot["nodes"]]
-        expected = state_hash(version, nodes, redirects, registers)
+        expected = state_hash(version, nodes, redirects, registers, comments, suggestions)
         if expected != snapshot["hash"]:
             raise ValueError(
                 f"snapshot hash mismatch: expected {expected}, got {snapshot['hash']}"
@@ -379,6 +647,28 @@ class RgaEngine:
         self.version = dict(version)
         self.redirects = dict(redirects)
         self.registers = dict(registers)
+        self.comments = {
+            cid: {
+                "anchorStart": v[0],
+                "anchorEnd": v[1],
+                "text": v[2],
+                "authorId": v[3],
+                "resolvedBy": (v[4], v[5]) if v[4] else None,
+            }
+            for cid, v in comments.items()
+        }
+        self.suggestions = {
+            sid: {
+                "anchorStart": v[0],
+                "anchorEnd": v[1],
+                "leftOf": v[2],
+                "replacement": v[3],
+                "authorId": v[4],
+            }
+            for sid, v in suggestions.items()
+        }
+        self.accepts = {sid: (v[5], v[6]) for sid, v in suggestions.items() if v[7] == "accepted"}
+        self.rejects = {sid: (v[5], v[6]) for sid, v in suggestions.items() if v[7] == "rejected"}
         self.head = None
         prev = None
         for nid, char, visible, origin_left in nodes:

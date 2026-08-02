@@ -99,10 +99,68 @@ seq 数值序）决定，与应用顺序无关。同一操作集以任意顺序�
 **光标锚定**：光标锚定元素 ID（位于该元素之后）。目标被删除后按确定性方向
 （向文档头）移动到最近可见元素之后；并发插入时位置由各副本独立解析且一致。
 
+## 多文档原子事务
+
+一次用户命令可以同时修改正文、标题和引用关系（可跨文档），所有子操作共享
+`transactionId`（信封增加可选字段）：
+
+```json
+{ "documentId": "doc1", "actorId": "A", "seq": 7, "opId": "A:7",
+  "deps": ["A:6"],
+  "payload": { "type": "set_ref", "refId": "link", "targetDoc": "doc2" },
+  "tx": { "id": "A#tx3", "index": 2, "count": 5 } }
+```
+
+- **成员仍是普通信封**：actor/seq/opId/deps 与确认水位机制完全不变
+  （每个成员使用所在文档内的连续 seq；opId 在单文档内唯一，
+  TxManager 与数据库均按 `documentId+opId` 复合键去重）。
+- **原子显示**：TxManager（[tx.ts](frontend/src/crdt/tx.ts) ↔
+  [tx_manager.py](backend/tx_manager.py)）在 **全部 count 个成员到达且依赖
+  齐备前** 不把任何成员交给文档引擎——部分投递、断线、乱序都不暴露半完成
+  状态；齐备后按 index 顺序一次性生效。服务端同样经 TxManager 路由，
+  状态接口与快照永远不含半完成事务；`tx` 字段随操作持久化，
+  **服务重启后重放仍走事务路径**。
+- **标题与引用是确定性寄存器**：`set_title` / `set_ref` 按 (actorId, seq)
+  全序 LWW，与到达顺序无关；随快照持久化并计入状态哈希。
+- **依赖判定的文档隔离**：信封 deps 永远指向同一文档内的操作；
+  兄弟成员按文档分组判定（回归测试：跨文档相同 opId 不得互相满足依赖）。
+- **事务取消**：作者以 `commitCancel` 替代 `commit` 发送取消标记
+  （`tx_cancel` payload，`tx.cancel=true`，占作者下一个连续 seq）。
+  取消标记先被副本知晓时，该事务成员永久为 no-op
+  （只占位推进版本向量）。取消仅在成员尚未传播时有效。
+- **收敛**：不同事务之间仍按既有 RGA 规则收敛；事务内部重复、乱序、重放
+  不产生额外字符。**文档集合哈希**（各文档状态哈希的组合）与 **事务哈希**
+  （txId → 解析状态 + 成员 opId 列表）跨副本一致。
+
+## 评论与建议修改
+
+基于稳定元素 ID 与原子事务的协作审阅能力（payload：`add_comment` /
+`resolve_comment` / `propose_suggestion` / `accept_suggestion` /
+`reject_suggestion`，随快照持久化并计入状态哈希）：
+
+- **评论锚点引用字符 ID 区间** `[anchorStart, anchorEnd]`（含端点）：
+  正文并发插入/删除后，锚点经链表位置与 tombstone redirect 确定性解析为
+  可见区间，各副本位置一致；**区间完全删除时评论保留为可解释的
+  `orphaned` 状态**（含压缩后：锚点命中 redirect 表仍判定孤立）；
+  显式解决 → `resolved`（派生优先级 resolved > orphaned > open）。
+- **建议修改**记录锚点区间、替换文本与 `leftOf`（区间左邻，跨客户端共享的
+  确定性插入锚点）。**接受建议生成普通 CRDT 事务**
+  `[accept_suggestion, ...deletes, ...inserts]`：删除按元素 ID（天然幂等），
+  替换文本使用共享确定性 nodeId（`accept/{suggestionId}:{i}`）——
+  **重复接受、旧客户端接受、并发接受都不会重复修改正文**
+  （本地守卫 + 结构幂等 + 事务去重三重保证）；**拒绝只改变建议状态**，
+  不动正文。裁定状态取 accept/reject 中 (actorId, seq) 较大一方，
+  平手优先 accepted，与到达顺序无关。
+- **三客户端排列测试**（`frontend/test/comments.test.ts` ↔
+  `backend/tests/test_comments.py` + 协议用例）：重叠建议、锚点删除、
+  离线评论重放、接受与正文编辑并发、快照恢复、tombstone 压缩，以及
+  固定种子（31、20260802）120 步混合轨迹以 **4 种排列**重放——
+  最终文本、评论状态、建议状态、状态哈希、事务哈希全部收敛。
+
 ## 测试种子与实际结果
 
 ```bash
-npm test        # 13 passed (backend) + 18 passed (frontend)
+npm test        # 32 passed (backend) + 35 passed (frontend)
 npm run build   # tsc && vite build 成功
 ```
 
@@ -111,31 +169,38 @@ npm run build   # tsc && vite build 成功
   每种子 3 actor × 150 步随机轨迹（插入/删除/断线分区/乱序投递），
   再以 **1 种排序 + 3 种随机排列（共 4 种 ≥ 3）** 投递给全新副本并逐条重放
   去重——文本、版本向量、哈希全部一致，pending 清零。实测通过。
+- **固定种子多事务轨迹收敛**（`frontend/test/tx.test.ts`、
+  `backend/tests/test_tx.py`）：种子 **11、20260802**，2 文档 × 3 actor ×
+  90 步（多文档事务/单操作/删除混合），4 种排列重放——文档集合哈希与
+  事务哈希全部一致。实测通过。
 - **双客户端协议测试**（`backend/tests/test_protocol.py`，真实 WebSocket
-  服务端 + 临时 SQLite）7 个用例：插入/删除收敛、断线重连增量补齐、
+  服务端 + 临时 SQLite）11 个用例：插入/删除收敛、断线重连增量补齐、
   duplicate/out_of_order/重连重放、单活动 socket 顶替（4000）、
-  压缩 + 过期向量快照 + 防重注入、压缩安全条件阻止/放行、删除先于插入。
-  实测 13/13 通过。
+  压缩 + 过期向量快照 + 防重注入、压缩安全条件阻止/放行、删除先于插入、
+  **跨文档事务原子性（部分投递不暴露半完成状态）、事务成员重复确认、
+  事务取消、服务重启（事务中途重启不暴露半状态、水位不丢）**。实测通过。
 - **跨语言哈希对拍**：`canonicalString`/`canonical_string` 与
   `stateHash`/`state_hash` 在 TS 与 Python 侧断言同一期望值
-  `a2356886…9e7fd4`，保证快照哈希跨端可验证。
+  `e40dac6c…457a58`（含寄存器行），保证快照哈希跨端可验证。
 
 ## 目录结构
 
 ```
 backend/
   crdt_engine.py    # Python 确定性 RGA 引擎（与前端逐行对应）
-  database.py       # SQLite：信封/水位/向量/地平线/快照/光标
-  doc_state.py      # 文档状态 + 压缩安全逻辑
+  tx_manager.py     # 多文档原子事务管理器
+  database.py       # SQLite：信封(tx)/水位/向量/地平线/快照/光标
+  doc_state.py      # 文档状态 + 事务路由 + 压缩安全逻辑
   main.py           # FastAPI + WS 协议
   connection_manager.py
-  tests/            # pytest：引擎收敛 + 双客户端协议
+  tests/            # pytest：引擎收敛 + 事务 + 双客户端协议
 frontend/
-  src/crdt/envelope.ts   # 信封、快照、sha256、规范化串
-  src/crdt/rga.ts        # TS 确定性 RGA 引擎
+  src/crdt/envelope.ts   # 信封(tx)、快照、sha256、规范化串
+  src/crdt/rga.ts        # TS 确定性 RGA 引擎（含寄存器）
+  src/crdt/tx.ts         # 多文档原子事务管理器
   src/network/websocket.ts  # 单活动 socket（epoch 守卫）
   src/network/offline.ts    # 离线队列 + 本地快照
-  src/hooks/useEditor.ts    # 信封流、光标锚定、四态 opLog
+  src/hooks/useEditor.ts    # 信封流、事务命令、光标锚定、四态 opLog
   src/components/           # Editor / Timeline（四态时间线）/ Toolbar
-  test/                     # vitest：基础算法 + 固定种子收敛
+  test/                     # vitest：基础算法 + 固定种子收敛 + 事务
 ```

@@ -148,20 +148,19 @@ describe('多文档原子事务', () => {
     const c = makeMgr('C');
 
     const builder = a.beginTx().insert('doc1', 'xyz', 0).setTitle('doc1', 'cancelled');
-    // 组成后取消：只发取消标记；members 模拟泄露/重放的脏成员
-    const { marker, members } = a.commitCancelLocal(builder, 'doc1');
-    expect(marker.seq).toBe(5); // 4 个成员占用 seq 1..4
+    // 取消标记替代成员发送（标记占作者下一个连续 seq）
+    const marker = a.commitCancelLocal(builder, 'doc1');
+    expect(marker.seq).toBe(1);
 
-    // B、C 都先收到取消标记，再收到泄露的成员（应全部 no-op）
+    // B、C 收到取消标记（含重放）→ 事务取消，无一字生效
     for (const replica of [b, c]) {
       replica.route(marker);
+      replica.route(marker); // 重放
       expect(replica.getTxStatus(builder.id)).toBe('cancelled');
-      members.forEach((env) => replica.route(env));
-      members.forEach((env) => replica.route(env)); // 重放
       expect(replica.getEngine('doc1').getText()).toBe('');
       expect(replica.getEngine('doc1').getTitle()).toBe('');
       expect(replica.getEngine('doc1').getAllNodes().length).toBe(0);
-      // 版本向量与作者一致（成员 + 标记连续占位）
+      // 版本向量与作者一致（标记占位推进）
       expect(replica.getEngine('doc1').getVersion()).toEqual(a.getEngine('doc1').getVersion());
     }
 
@@ -174,6 +173,31 @@ describe('多文档原子事务', () => {
     expect(b.getDocSetHash()).toBe(a.getDocSetHash());
     expect(c.getDocSetHash()).toBe(a.getDocSetHash());
     expect(b.getTxHash()).toBe(c.getTxHash());
+  });
+
+  it('跨文档相同 opId 不得互相满足依赖（回归）', () => {
+    const a = makeMgr('A');
+    // doc2 的非事务操作 A:1；doc1 即将在同名 opId 下产生 tx 成员
+    const base = a.getEngine('doc2').localInsert('y', 0); // doc2/A:1
+    // tx: member0 = doc1/A:1（与 doc2/A:1 同 opId），member1 = doc2/A:2 依赖 doc2/A:1
+    const tx = a.beginTx().insert('doc1', 'x', 0).insert('doc2', 'z', 1);
+    const envs = a.commitLocal(tx);
+    expect(envs[0].opId).toBe('A:1');
+    expect(envs[1].opId).toBe('A:2');
+    expect(envs[1].deps).toContain('A:1'); // 指 doc2 的 A:1，不是 doc1 的
+
+    const b = makeMgr('B');
+    // 只投递 tx 成员：doc1/A:1 不得被误认为 doc2/A:1 的依赖
+    deliver(b, envs);
+    expect(b.getTxStatus(tx.id)).toBe('unresolved');
+    expect(b.getEngine('doc2').getText()).toBe('');
+
+    // 补齐 doc2/A:1 → 解析且顺序正确
+    b.route(base);
+    expect(b.getTxStatus(tx.id)).toBe('applied');
+    expect(b.getEngine('doc2').getText()).toBe('yz');
+    expect(b.getEngine('doc1').getText()).toBe('x');
+    expect(b.getDocSetHash()).toBe(a.getDocSetHash());
   });
 
   it('固定种子多事务随机轨迹：≥3 种排列下文档集合哈希与事务哈希一致', () => {

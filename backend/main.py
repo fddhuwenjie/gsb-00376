@@ -80,6 +80,8 @@ async def get_document(doc_id: str):
         "text": state.engine.get_text(),
         "title": state.engine.get_title(),
         "refs": state.engine.get_refs(),
+        "comments": state.engine.list_comments(),
+        "suggestions": state.engine.list_suggestions(),
         "version": state.engine.get_version(),
         "hash": state.engine.get_state_hash(),
         "watermarks": await get_all_watermarks(doc_id),
@@ -128,7 +130,8 @@ def _validate_envelope(message: dict) -> Optional[str]:
     payload = message["payload"]
     ptype = payload.get("type")
     if ptype == "insert":
-        if payload.get("nodeId") != message["opId"] or "char" not in payload:
+        # nodeId 通常为 opId；接受建议等场景使用共享确定性 nodeId（只要求非空）
+        if not payload.get("nodeId") or "char" not in payload:
             return "invalid insert payload"
     elif ptype == "delete":
         if not payload.get("targetId"):
@@ -142,6 +145,18 @@ def _validate_envelope(message: dict) -> Optional[str]:
     elif ptype == "tx_cancel":
         if not payload.get("txId"):
             return "invalid tx_cancel payload"
+    elif ptype == "add_comment":
+        if not payload.get("commentId") or "text" not in payload:
+            return "invalid add_comment payload"
+    elif ptype == "resolve_comment":
+        if not payload.get("commentId"):
+            return "invalid resolve_comment payload"
+    elif ptype == "propose_suggestion":
+        if not payload.get("suggestionId") or "replacement" not in payload:
+            return "invalid propose_suggestion payload"
+    elif ptype in ("accept_suggestion", "reject_suggestion"):
+        if not payload.get("suggestionId"):
+            return f"invalid {ptype} payload"
     else:
         return "unknown payload type"
     tx = message.get("tx")
