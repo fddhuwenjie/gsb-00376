@@ -174,11 +174,13 @@ npm run build   # tsc && vite build 成功
   90 步（多文档事务/单操作/删除混合），4 种排列重放——文档集合哈希与
   事务哈希全部一致。实测通过。
 - **双客户端协议测试**（`backend/tests/test_protocol.py`，真实 WebSocket
-  服务端 + 临时 SQLite）11 个用例：插入/删除收敛、断线重连增量补齐、
+  服务端 + 临时 SQLite）13 个用例：插入/删除收敛、断线重连增量补齐、
   duplicate/out_of_order/重连重放、单活动 socket 顶替（4000）、
   压缩 + 过期向量快照 + 防重注入、压缩安全条件阻止/放行、删除先于插入、
   **跨文档事务原子性（部分投递不暴露半完成状态）、事务成员重复确认、
-  事务取消、服务重启（事务中途重启不暴露半状态、水位不丢）**。实测通过。
+  事务取消、服务重启（事务中途重启不暴露半状态、水位不丢）**，
+  **三客户端并发接受建议（正文不重复、状态与哈希收敛）、
+  评论锚点删除后各端一致 orphaned**。实测通过。
 - **跨语言哈希对拍**：`canonicalString`/`canonical_string` 与
   `stateHash`/`state_hash` 在 TS 与 Python 侧断言同一期望值
   `e40dac6c…457a58`（含寄存器行），保证快照哈希跨端可验证。
@@ -200,7 +202,7 @@ frontend/
   src/crdt/tx.ts         # 多文档原子事务管理器
   src/network/websocket.ts  # 单活动 socket（epoch 守卫）
   src/network/offline.ts    # 离线队列 + 本地快照
-  src/hooks/useEditor.ts    # 信封流、事务命令、光标锚定、四态 opLog
-  src/components/           # Editor / Timeline（四态时间线）/ Toolbar
-  test/                     # vitest：基础算法 + 固定种子收敛 + 事务
+  src/hooks/useEditor.ts    # 信封流、事务命令、评论/建议、光标锚定、四态 opLog
+  src/components/           # Editor / Timeline / Toolbar / CommentsPanel（评论与建议）
+  test/                     # vitest：基础算法 + 固定种子收敛 + 事务 + 评论/建议
 ```
