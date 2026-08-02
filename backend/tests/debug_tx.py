@@ -59,24 +59,27 @@ for _ in range(3):
 
 order = perms[1]
 replica = make_mgr("R")
+eng2 = replica.get_engine("doc2")
 
-orig_ready = TxManager._all_members_deps_ready
-def traced_ready(self, rec):
-    result = orig_ready(self, rec)
-    if rec.id == "B#tx1" and result:
-        print(f"depsReady TRUE for B#tx1")
-        sibling_ids = {e["opId"] for e in rec.members.values()}
-        for env in rec.members.values():
-            engine = self.get_engine(env["documentId"])
-            for d in env["deps"]:
-                print(f"  {env['opId']} dep {d}: engine(doc={env['documentId']}).has={engine.has(d)} "
-                      f"(seen={d in engine.seen}, version={engine.version}), sibling={d in sibling_ids}")
-    return result
-TxManager._all_members_deps_ready = traced_ready
+orig_apply_resolved = RgaEngine.apply_resolved
+def traced_ar(self, env, effective):
+    if self.document_id == "doc2" and env["actorId"] == "B":
+        before = self.version.get("B")
+        orig_apply_resolved(self, env, effective)
+        print(f"apply_resolved doc2 {env['opId']} eff={effective} versionB {before}->{self.version.get('B')} tx={env.get('tx',{}).get('id') if env.get('tx') else None}")
+        return
+    orig_apply_resolved(self, env, effective)
+RgaEngine.apply_resolved = traced_ar
+
+orig_drain = RgaEngine._drain_pending
+def traced_drain(self):
+    rel = orig_drain(self)
+    if self.document_id == "doc2":
+        b_rel = [x for x in rel if x.startswith("B:")]
+        if b_rel:
+            print(f"engine drain doc2 released B: {b_rel} versionB={self.version.get('B')}")
+    return rel
+RgaEngine._drain_pending = traced_drain
 
 for e in order:
     replica.route(e)
-    if replica.txs.get("B#tx1") and replica.txs["B#tx1"].resolved:
-        print("B#tx1 resolved as", replica.txs["B#tx1"].resolved)
-        break
-TxManager._all_members_deps_ready = orig_ready
