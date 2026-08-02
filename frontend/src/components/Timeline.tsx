@@ -1,233 +1,97 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { Operation } from '../crdt/rga';
-import { getApiUrl } from '../config/api';
+import React, { useMemo } from 'react';
+import { OpLogEntry, OpLogStatus } from '../hooks/useEditor';
 
 interface TimelineProps {
-  docId: string;
-  onReplay: (timestamp: string) => Promise<void>;
-  onStopReplay: () => void;
-  isReplaying: boolean;
-  allOperations: Operation[];
+  opLog: OpLogEntry[];
+  localSiteId: string;
+  stateHash: string;
 }
 
-export const Timeline: React.FC<TimelineProps> = ({
-  docId,
-  onReplay,
-  onStopReplay,
-  isReplaying,
-  allOperations
-}) => {
-  const [timelinePoints, setTimelinePoints] = useState<Array<{ timestamp: string; opCount: number }>>([]);
-  const [currentTime, setCurrentTime] = useState<string>('');
-  const [isDragging, setIsDragging] = useState(false);
-  const [replayTime, setReplayTime] = useState<string>('');
-  const timelineRef = useRef<HTMLDivElement>(null);
+const statusConfig: Record<OpLogStatus, { label: string; className: string }> = {
+  unconfirmed: { label: '未确认', className: 'bg-yellow-100 text-yellow-800 border-yellow-300' },
+  confirmed: { label: '已确认', className: 'bg-green-100 text-green-800 border-green-300' },
+  pending: { label: 'pending', className: 'bg-blue-100 text-blue-800 border-blue-300' },
+  duplicate: { label: '去重', className: 'bg-gray-100 text-gray-500 border-gray-300' },
+};
 
-  useEffect(() => {
-    const fetchTimeline = async () => {
-      try {
-        const response = await fetch(getApiUrl(`/api/docs/${docId}/timeline`));
-        const data = await response.json();
-        setTimelinePoints(data.timeline || []);
-      } catch (e) {
-        console.error('Failed to fetch timeline:', e);
-      }
+/**
+ * 操作时间线：区分 未确认 / 已确认 / pending / 去重 四种状态。
+ */
+export const Timeline: React.FC<TimelineProps> = ({ opLog, localSiteId, stateHash }) => {
+  const counts = useMemo(() => {
+    const c: Record<OpLogStatus, number> = {
+      unconfirmed: 0,
+      confirmed: 0,
+      pending: 0,
+      duplicate: 0,
     };
-    fetchTimeline();
-  }, [docId]);
+    opLog.forEach((e) => {
+      c[e.status]++;
+    });
+    return c;
+  }, [opLog]);
 
-  useEffect(() => {
-    const updateTime = () => {
-      const now = new Date();
-      setCurrentTime(now.toISOString());
-    };
-    updateTime();
-    const timer = setInterval(updateTime, 1000);
-    return () => clearInterval(timer);
-  }, []);
-
-  const getMinMaxTimes = () => {
-    const now = new Date();
-    if (timelinePoints.length === 0) {
-      return {
-        min: new Date(now.getTime() - 3600000),
-        max: now
-      };
-    }
-    let min = new Date(timelinePoints[0].timestamp);
-    let max = new Date(timelinePoints[timelinePoints.length - 1].timestamp);
-    
-    if (isNaN(min.getTime())) min = new Date(now.getTime() - 3600000);
-    if (isNaN(max.getTime())) max = now;
-    
-    if (min.getTime() >= max.getTime()) {
-      min = new Date(now.getTime() - 3600000);
-      max = now;
-    }
-    
-    return { min, max };
-  };
-
-  const { min, max } = getMinMaxTimes();
-
-  const handleSliderChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const value = parseInt(e.target.value, 10);
-    const minTime = min.getTime();
-    const maxTime = max.getTime();
-    const targetTime = new Date(minTime + (value / 100) * (maxTime - minTime));
-    const isoTime = targetTime.toISOString();
-    setReplayTime(isoTime);
-
-    if (!isDragging) {
-      await onReplay(isoTime);
-    }
-  };
-
-  const handleMouseDown = () => {
-    setIsDragging(true);
-  };
-
-  const handleMouseUp = async () => {
-    setIsDragging(false);
-    if (replayTime) {
-      await onReplay(replayTime);
-    }
-  };
-
-  const handlePlayback = async () => {
-    if (timelinePoints.length === 0) return;
-
-    const startTime = min.getTime();
-    const endTime = max.getTime();
-    const duration = 5000;
-    const steps = 100;
-    const stepDuration = duration / steps;
-
-    let currentStep = 0;
-
-    const playStep = async () => {
-      if (currentStep > steps) {
-        onStopReplay();
-        return;
-      }
-
-      const progress = currentStep / steps;
-      const targetTime = new Date(startTime + progress * (endTime - startTime));
-      await onReplay(targetTime.toISOString());
-      setReplayTime(targetTime.toISOString());
-
-      currentStep++;
-      setTimeout(playStep, stepDuration);
-    };
-
-    playStep();
-  };
-
-  const formatTime = (isoString: string) => {
-    try {
-      const d = new Date(isoString);
-      return d.toLocaleString('zh-CN', {
-        month: '2-digit',
-        day: '2-digit',
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit'
-      });
-    } catch {
-      return isoString;
-    }
-  };
-
-  const getSliderValue = () => {
-    const minTime = min.getTime();
-    const maxTime = max.getTime();
-    
-    if (minTime >= maxTime) return 100;
-    
-    if (isReplaying && replayTime) {
-      const replayT = new Date(replayTime).getTime();
-      if (isNaN(replayT)) return 100;
-      return Math.min(100, Math.max(0, ((replayT - minTime) / (maxTime - minTime)) * 100));
-    }
-    return 100;
-  };
+  const recent = useMemo(() => [...opLog].reverse().slice(0, 30), [opLog]);
 
   return (
     <div className="bg-white rounded-lg shadow p-4 mb-4">
       <div className="flex items-center justify-between mb-3">
-        <h3 className="text-sm font-medium text-gray-700">历史时间轴</h3>
-        <div className="flex gap-2">
-          {isReplaying ? (
-            <button
-              onClick={onStopReplay}
-              className="px-3 py-1 text-sm bg-red-500 text-white rounded hover:bg-red-600 transition-colors"
+        <h3 className="text-sm font-medium text-gray-700">操作时间线</h3>
+        <div className="flex gap-3 text-xs">
+          {(Object.keys(statusConfig) as OpLogStatus[]).map((s) => (
+            <span
+              key={s}
+              className={`px-2 py-0.5 rounded border ${statusConfig[s].className}`}
             >
-              退出回放
-            </button>
-          ) : (
-            <button
-              onClick={handlePlayback}
-              disabled={timelinePoints.length === 0}
-              className="px-3 py-1 text-sm bg-blue-500 text-white rounded hover:bg-blue-600 transition-colors disabled:bg-gray-300 disabled:cursor-not-allowed"
-            >
-              播放历史
-            </button>
-          )}
+              {statusConfig[s].label} {counts[s]}
+            </span>
+          ))}
         </div>
       </div>
 
-      <div ref={timelineRef} className="relative">
-        <div className="h-2 bg-gray-200 rounded-full relative overflow-hidden">
-          <div
-            className="absolute top-0 left-0 h-full bg-blue-500 rounded-full transition-all"
-            style={{ width: `${getSliderValue()}%` }}
-          />
-          {timelinePoints.map((point, index) => {
-            const minTime = min.getTime();
-            const maxTime = max.getTime();
-            const pointTime = new Date(point.timestamp).getTime();
-            
-            if (minTime >= maxTime || isNaN(pointTime)) return null;
-            
-            const pos = ((pointTime - minTime) / (maxTime - minTime)) * 100;
-            return (
-              <div
-                key={index}
-                className="absolute top-0 w-1 h-full bg-blue-700 opacity-50"
-                style={{ left: `${Math.min(100, Math.max(0, pos))}%` }}
-                title={`${formatTime(point.timestamp)} - ${point.opCount} 次操作`}
-              />
-            );
-          })}
+      {recent.length === 0 ? (
+        <div className="text-xs text-gray-400">暂无操作</div>
+      ) : (
+        <div className="max-h-40 overflow-y-auto">
+          <table className="w-full text-xs">
+            <thead>
+              <tr className="text-left text-gray-400 border-b">
+                <th className="py-1 pr-2 font-normal">opId</th>
+                <th className="py-1 pr-2 font-normal">类型</th>
+                <th className="py-1 pr-2 font-normal">内容</th>
+                <th className="py-1 pr-2 font-normal">来源</th>
+                <th className="py-1 font-normal">状态</th>
+              </tr>
+            </thead>
+            <tbody>
+              {recent.map((entry) => (
+                <tr key={entry.opId} className="border-b border-gray-50">
+                  <td className="py-1 pr-2 font-mono text-gray-600">{entry.opId}</td>
+                  <td className="py-1 pr-2 text-gray-600">
+                    {entry.kind === 'insert' ? '插入' : '删除'}
+                  </td>
+                  <td className="py-1 pr-2 font-mono text-gray-800 max-w-[120px] truncate">
+                    {entry.kind === 'insert' ? entry.detail : `→ ${entry.detail}`}
+                  </td>
+                  <td className="py-1 pr-2 text-gray-500">
+                    {entry.actorId === localSiteId ? '本地' : '远端'}
+                  </td>
+                  <td className="py-1">
+                    <span
+                      className={`px-1.5 py-0.5 rounded border ${statusConfig[entry.status].className}`}
+                    >
+                      {statusConfig[entry.status].label}
+                    </span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </div>
+      )}
 
-        <input
-          type="range"
-          min="0"
-          max="100"
-          value={getSliderValue()}
-          onChange={handleSliderChange}
-          onMouseDown={handleMouseDown}
-          onMouseUp={handleMouseUp}
-          onTouchStart={handleMouseDown}
-          onTouchEnd={handleMouseUp}
-          className="absolute top-0 left-0 w-full h-full opacity-0 cursor-pointer"
-          style={{ height: '8px' }}
-        />
-      </div>
-
-      <div className="flex justify-between mt-2 text-xs text-gray-500">
-        <span>{formatTime(min.toISOString())}</span>
-        {isReplaying && replayTime && (
-          <span className="text-blue-600 font-medium">
-            回放中: {formatTime(replayTime)}
-          </span>
-        )}
-        <span>{formatTime(max.toISOString())}</span>
-      </div>
-
-      <div className="mt-3 text-xs text-gray-500">
-        总操作数: {allOperations.length} | 时间点: {timelinePoints.length}
+      <div className="mt-2 text-xs text-gray-400 font-mono truncate">
+        状态哈希: {stateHash || '-'}
       </div>
     </div>
   );

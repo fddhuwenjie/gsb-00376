@@ -1,16 +1,20 @@
-import { Operation } from '../crdt/rga';
+import { OpEnvelope, Snapshot } from '../crdt/envelope';
 
 const STORAGE_PREFIX = 'crdt_editor_';
 
 export interface OfflineState {
   siteId: string;
-  clock: number;
-  pendingOps: Operation[];
-  lastSyncTime: string | null;
   docId: string;
-  localOps: Operation[];
+  /** 未确认操作（重连后按序重发，服务端按水位去重） */
+  pendingOps: OpEnvelope[];
+  /** 本地持久化快照（含版本向量与哈希，重开页面时恢复） */
+  snapshot: Snapshot | null;
 }
 
+/**
+ * 离线持久化：siteId、未确认操作队列、本地快照。
+ * 快照通过引擎哈希校验，损坏时丢弃并从服务端重建。
+ */
 export class OfflineStorage {
   private docId: string;
   private storageKey: string;
@@ -24,12 +28,10 @@ export class OfflineStorage {
     try {
       const existing = this.load();
       const merged: OfflineState = {
-        siteId: state.siteId || existing.siteId || this.generateSiteId(),
-        clock: state.clock ?? existing.clock ?? 0,
-        pendingOps: state.pendingOps || existing.pendingOps || [],
-        lastSyncTime: state.lastSyncTime ?? existing.lastSyncTime ?? null,
+        siteId: state.siteId ?? existing.siteId ?? this.generateSiteId(),
         docId: this.docId,
-        localOps: state.localOps || existing.localOps || []
+        pendingOps: state.pendingOps ?? existing.pendingOps ?? [],
+        snapshot: state.snapshot !== undefined ? state.snapshot : existing.snapshot ?? null,
       };
       localStorage.setItem(this.storageKey, JSON.stringify(merged));
     } catch (e) {
@@ -67,68 +69,33 @@ export class OfflineStorage {
     return newSiteId;
   }
 
-  getClock(): number {
-    const state = this.load();
-    return state.clock ?? 0;
+  getPendingOps(): OpEnvelope[] {
+    return this.load().pendingOps || [];
   }
 
-  setClock(clock: number): void {
-    this.save({ clock });
-  }
-
-  getPendingOps(): Operation[] {
-    const state = this.load();
-    return state.pendingOps || [];
-  }
-
-  addPendingOp(op: Operation): void {
-    const ops = this.getPendingOps();
-    ops.push(op);
+  setPendingOps(ops: OpEnvelope[]): void {
     this.save({ pendingOps: ops });
   }
 
-  addPendingOps(ops: Operation[]): void {
-    const existing = this.getPendingOps();
-    this.save({ pendingOps: [...existing, ...ops] });
+  addPendingOps(ops: OpEnvelope[]): void {
+    this.save({ pendingOps: [...this.getPendingOps(), ...ops] });
   }
 
-  removePendingOps(clocks: number[]): void {
-    const clockSet = new Set(clocks);
-    const ops = this.getPendingOps().filter(op => !clockSet.has(op.clock));
-    this.save({ pendingOps: ops });
+  removePendingOps(opIds: string[]): void {
+    const idSet = new Set(opIds);
+    this.setPendingOps(this.getPendingOps().filter((op) => !idSet.has(op.opId)));
   }
 
-  clearPendingOps(): void {
-    this.save({ pendingOps: [] });
+  getSnapshot(): Snapshot | null {
+    return this.load().snapshot ?? null;
   }
 
-  getLocalOps(): Operation[] {
-    const state = this.load();
-    return state.localOps || [];
-  }
-
-  addLocalOp(op: Operation): void {
-    const ops = this.getLocalOps();
-    ops.push(op);
-    this.save({ localOps: ops });
-  }
-
-  addLocalOps(ops: Operation[]): void {
-    const existing = this.getLocalOps();
-    this.save({ localOps: [...existing, ...ops] });
-  }
-
-  getLastSyncTime(): string | null {
-    const state = this.load();
-    return state.lastSyncTime || null;
-  }
-
-  setLastSyncTime(time: string): void {
-    this.save({ lastSyncTime: time });
+  setSnapshot(snapshot: Snapshot): void {
+    this.save({ snapshot });
   }
 
   private generateSiteId(): string {
-    return `${Date.now().toString(36)}_${Math.random().toString(36).substr(2, 9)}`;
+    return `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 11)}`;
   }
 }
 

@@ -14,11 +14,21 @@ class ConnectionManager:
         self.site_info: Dict[str, Dict[str, str]] = defaultdict(dict)
 
     async def connect(self, doc_id: str, site_id: str, user_name: str, websocket: WebSocket):
+        # 同一 actor 只允许一个活动 socket：旧连接被新连接顶替时主动关闭
+        old = self.doc_connections[doc_id].get(site_id)
+        if old is not None and old is not websocket:
+            try:
+                await old.close(code=4000)
+            except Exception:
+                pass
         self.doc_connections[doc_id][site_id] = websocket
         self.site_info[doc_id][site_id] = user_name
         logger.info(f"Site {site_id} ({user_name}) connected to document {doc_id}")
 
-    def disconnect(self, doc_id: str, site_id: str):
+    def disconnect(self, doc_id: str, site_id: str, websocket: WebSocket = None):
+        # 仅当断开的仍是当前活动 socket 时才移除，避免旧连接迟到事件顶掉新连接
+        if websocket is not None and self.doc_connections[doc_id].get(site_id) is not websocket:
+            return
         if site_id in self.doc_connections[doc_id]:
             del self.doc_connections[doc_id][site_id]
         if site_id in self.site_info[doc_id]:

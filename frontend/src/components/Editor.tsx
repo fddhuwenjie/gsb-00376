@@ -1,15 +1,17 @@
 import React, { useRef, useEffect, useState, useCallback } from 'react';
-import { CursorInfo } from '../crdt/rga';
+import { ResolvedCursor, Caret } from '../hooks/useEditor';
 
 interface EditorProps {
   text: string;
   onInsert: (text: string, position: number) => void;
   onDelete: (start: number, end: number) => void;
-  onCursorChange: (position: number, selectionStart?: number, selectionEnd?: number) => void;
-  cursors: Map<string, CursorInfo>;
+  onCursorChange: (position: number) => void;
+  /** 远端光标（已按本地副本从锚定元素 ID 解析为位置） */
+  cursors: Map<string, ResolvedCursor>;
   localSiteId: string;
+  /** 本地光标目标位置（由锚定元素 ID 解析；token 变化时应用） */
+  caret: Caret | null;
   disabled?: boolean;
-  isReplaying?: boolean;
 }
 
 const SITE_COLORS = [
@@ -34,12 +36,11 @@ export const Editor: React.FC<EditorProps> = ({
   onCursorChange,
   cursors,
   localSiteId,
-  disabled = false,
-  isReplaying = false
+  caret,
+  disabled = false
 }) => {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const overlayRef = useRef<HTMLDivElement>(null);
-  const containerRef = useRef<HTMLDivElement>(null);
   const [compositionStart, setCompositionStart] = useState<number | null>(null);
   const [textareaHeight, setTextareaHeight] = useState(0);
   const lastTextRef = useRef(text);
@@ -53,13 +54,22 @@ export const Editor: React.FC<EditorProps> = ({
       lastTextRef.current = text;
       textarea.value = text;
 
-      if (!isReplaying) {
-        const len = text.length;
-        textarea.selectionStart = Math.min(start, len);
-        textarea.selectionEnd = Math.min(end, len);
-      }
+      const len = text.length;
+      textarea.selectionStart = Math.min(start, len);
+      textarea.selectionEnd = Math.min(end, len);
     }
-  }, [text, isReplaying]);
+  }, [text]);
+
+  // 锚定光标：token 变化时把光标移动到锚解析出的位置
+  useEffect(() => {
+    if (!caret || !textareaRef.current) return;
+    const textarea = textareaRef.current;
+    const pos = Math.min(caret.pos, textarea.value.length);
+    if (document.activeElement === textarea) {
+      textarea.selectionStart = pos;
+      textarea.selectionEnd = pos;
+    }
+  }, [caret]);
 
   useEffect(() => {
     const updateHeight = () => {
@@ -111,7 +121,7 @@ export const Editor: React.FC<EditorProps> = ({
   }, []);
 
   const handleInput = useCallback((e: React.FormEvent<HTMLTextAreaElement>) => {
-    if (isReplaying || disabled) return;
+    if (disabled) return;
     if (compositionStart !== null) return;
 
     const textarea = e.currentTarget;
@@ -138,7 +148,7 @@ export const Editor: React.FC<EditorProps> = ({
       const insertedText = newValue.substring(start, newEnd);
       onInsert(insertedText, start);
     }
-  }, [onDelete, onInsert, compositionStart, isReplaying, disabled]);
+  }, [onDelete, onInsert, compositionStart, disabled]);
 
   const handleCompositionStart = useCallback(() => {
     if (textareaRef.current) {
@@ -147,7 +157,7 @@ export const Editor: React.FC<EditorProps> = ({
   }, []);
 
   const handleCompositionEnd = useCallback((e: React.CompositionEvent<HTMLTextAreaElement>) => {
-    if (isReplaying || disabled) {
+    if (disabled) {
       setCompositionStart(null);
       return;
     }
@@ -175,37 +185,27 @@ export const Editor: React.FC<EditorProps> = ({
     }
 
     setCompositionStart(null);
-  }, [onDelete, onInsert, compositionStart, isReplaying, disabled]);
+  }, [onDelete, onInsert, compositionStart, disabled]);
 
   const handleSelect = useCallback(() => {
-    if (!textareaRef.current || isReplaying || disabled) return;
-
-    const { selectionStart, selectionEnd } = textareaRef.current;
-    onCursorChange(selectionEnd, selectionStart, selectionEnd);
-  }, [onCursorChange, isReplaying, disabled]);
+    if (!textareaRef.current || disabled) return;
+    onCursorChange(textareaRef.current.selectionEnd);
+  }, [onCursorChange, disabled]);
 
   const handleKeyDown = useCallback((e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (isReplaying || disabled) return;
+    if (disabled) return;
 
     const textarea = e.currentTarget;
 
     if (e.key === 'Tab') {
       e.preventDefault();
-      const { selectionStart, selectionEnd } = textarea;
+      const { selectionStart } = textarea;
       onInsert('  ', selectionStart);
-      setTimeout(() => {
-        textarea.selectionStart = textarea.selectionEnd = selectionStart + 2;
-      }, 0);
-      return;
-    }
-
-    if ((e.metaKey || e.ctrlKey) && e.key === 'z' && !e.shiftKey) {
-      e.preventDefault();
       return;
     }
 
     setTimeout(handleSelect, 0);
-  }, [onInsert, handleSelect, isReplaying, disabled]);
+  }, [onInsert, handleSelect, disabled]);
 
   const handleClick = useCallback(() => {
     setTimeout(handleSelect, 0);
@@ -220,44 +220,10 @@ export const Editor: React.FC<EditorProps> = ({
 
     cursors.forEach((cursor, siteId) => {
       if (siteId === localSiteId) return;
-      if (cursor.cursorPosition < 0 || cursor.cursorPosition > text.length) return;
+      if (cursor.position < 0 || cursor.position > text.length) return;
 
-      const coords = getCaretCoordinates(textarea, cursor.cursorPosition);
+      const coords = getCaretCoordinates(textarea, cursor.position);
       const color = getSiteColor(siteId);
-      const userName = cursors.get(siteId)?.userName || 'Anonymous';
-
-      if (cursor.selectionStart !== undefined && cursor.selectionEnd !== undefined &&
-          cursor.selectionStart !== cursor.selectionEnd) {
-        const selStart = Math.min(cursor.selectionStart, cursor.selectionEnd);
-        const selEnd = Math.max(cursor.selectionStart, cursor.selectionEnd);
-
-        let currentPos = selStart;
-        while (currentPos < selEnd) {
-          const lineStart = text.lastIndexOf('\n', currentPos - 1) + 1;
-          const lineEnd = text.indexOf('\n', currentPos);
-          const actualLineEnd = lineEnd === -1 ? text.length : lineEnd;
-          const segmentEnd = Math.min(selEnd, actualLineEnd);
-
-          const startCoords = getCaretCoordinates(textarea, currentPos);
-          const endCoords = getCaretCoordinates(textarea, segmentEnd);
-
-          elements.push(
-            <div
-              key={`selection-${siteId}-${currentPos}`}
-              className="absolute pointer-events-none opacity-30 rounded"
-              style={{
-                left: startCoords.left + 8,
-                top: startCoords.top + 8,
-                width: Math.max(endCoords.left - startCoords.left, 2),
-                height: lineHeight,
-                backgroundColor: color
-              }}
-            />
-          );
-
-          currentPos = segmentEnd + 1;
-        }
-      }
 
       elements.push(
         <div
@@ -275,7 +241,7 @@ export const Editor: React.FC<EditorProps> = ({
             className="absolute -top-5 left-0 px-1.5 py-0.5 text-xs text-white rounded whitespace-nowrap"
             style={{ backgroundColor: color }}
           >
-            {userName}
+            {cursor.userName}
           </div>
         </div>
       );
@@ -285,7 +251,7 @@ export const Editor: React.FC<EditorProps> = ({
   };
 
   return (
-    <div ref={containerRef} className="relative w-full h-full">
+    <div className="relative w-full h-full">
       <div
         ref={overlayRef}
         className="absolute top-0 left-0 w-full pointer-events-none z-10 overflow-hidden"
@@ -307,8 +273,8 @@ export const Editor: React.FC<EditorProps> = ({
         onClick={handleClick}
         onMouseUp={handleClick}
         spellCheck={false}
-        disabled={disabled || isReplaying}
-        placeholder={isReplaying ? "历史回放模式..." : "开始输入..."}
+        disabled={disabled}
+        placeholder="开始输入..."
       />
     </div>
   );

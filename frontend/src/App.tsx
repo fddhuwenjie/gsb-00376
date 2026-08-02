@@ -23,10 +23,9 @@ const App: React.FC = () => {
     connectionStatus,
     pendingOpsCount,
     sendCursorPosition,
-    isReplaying,
-    startReplay,
-    stopReplay,
-    getAllOperations,
+    opLog,
+    caret,
+    stateHash,
     siteId
   } = useEditor({ docId, userName });
 
@@ -95,36 +94,7 @@ const App: React.FC = () => {
           userName={userName}
         />
 
-        <Timeline
-          docId={docId}
-          onReplay={startReplay}
-          onStopReplay={stopReplay}
-          isReplaying={isReplaying}
-          allOperations={getAllOperations()}
-        />
-
-        {isReplaying && (
-          <div className="bg-yellow-50 border-l-4 border-yellow-400 p-4 mb-4 rounded">
-            <div className="flex items-center">
-              <div className="flex-shrink-0">
-                <svg className="h-5 w-5 text-yellow-400" viewBox="0 0 20 20" fill="currentColor">
-                  <path fillRule="evenodd" d="M8.257 3.099c.765-1.36 2.722-1.36 3.486 0l5.58 9.92c.75 1.334-.213 2.98-1.742 2.98H4.42c-1.53 0-2.493-1.646-1.743-2.98l5.58-9.92zM11 13a1 1 0 11-2 0 1 1 0 012 0zm-1-8a1 1 0 00-1 1v3a1 1 0 002 0V6a1 1 0 00-1-1z" clipRule="evenodd" />
-                </svg>
-              </div>
-              <div className="ml-3">
-                <p className="text-sm text-yellow-700">
-                  <strong>历史回放模式</strong> - 你正在查看历史版本，无法编辑。
-                </p>
-              </div>
-              <button
-                onClick={stopReplay}
-                className="ml-auto px-3 py-1 text-sm bg-yellow-500 text-white rounded hover:bg-yellow-600"
-              >
-                返回编辑
-              </button>
-            </div>
-          </div>
-        )}
+        <Timeline opLog={opLog} localSiteId={siteId} stateHash={stateHash} />
 
         <div className="bg-white rounded-lg shadow p-4 mb-4">
           <div className="flex items-center justify-between mb-3">
@@ -140,7 +110,7 @@ const App: React.FC = () => {
             onCursorChange={sendCursorPosition}
             cursors={cursors}
             localSiteId={siteId}
-            isReplaying={isReplaying}
+            caret={caret}
           />
         </div>
 
@@ -148,10 +118,10 @@ const App: React.FC = () => {
           <h3 className="text-sm font-medium text-gray-700 mb-2">使用说明</h3>
           <ul className="text-xs text-gray-500 space-y-1">
             <li>• 在两个浏览器窗口打开同一文档 URL 即可体验多人协同编辑</li>
-            <li>• 断网后可继续编辑，恢复连接后会自动同步所有修改</li>
-            <li>• 拖动时间轴滑块可以查看任意历史时刻的文档状态</li>
-            <li>• 不同颜色的光标表示不同用户的输入位置和选区</li>
-            <li>• 删除的字符以 tombstone 标记（visible=false）保留，确保合并正确性</li>
+            <li>• 断网后可继续编辑，恢复连接后自动按序重发未确认操作（服务端按水位去重）</li>
+            <li>• 操作时间线区分 未确认 / 已确认 / pending / 去重 四种状态</li>
+            <li>• 光标锚定元素 ID，目标被删除后自动移动到最近可见元素</li>
+            <li>• 删除的字符以 tombstone 标记保留；所有客户端确认水位越过后服务端压缩为快照</li>
           </ul>
         </div>
       </div>
