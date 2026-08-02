@@ -1,0 +1,3 @@
+# Root aggregate requirements for the CRDT editor backend + tests.
+# Install from the repo root with:  pip install -r requirements.txt
+-r backend/requirements.txt

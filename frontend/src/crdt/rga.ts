@@ -1,333 +1,320 @@
-export type NodeId = [string, number];
+/**
+ * RGA CRDT engine — TypeScript port of backend/rga.py.
+ *
+ * The document is a tree: each element's parent is its originLeft (HEAD = "").
+ * Document order is pre-order DFS with siblings visited by compareIds
+ * descending (higher id first).  This makes integration order-independent, so
+ * any replica that has applied the same op set has identical text, version
+ * vector and hash.
+ *
+ * MUST stay behaviourally identical to the Python reference.
+ */
 
-export interface CRDTNode {
-  id: NodeId;
+import { compareIds, ElemId, Envelope } from './envelope';
+import { sha256Hex } from './sha256';
+
+const HEAD: ElemId = '';
+
+export interface Element {
+  id: ElemId;
   char: string;
+  originLeft: ElemId | null;
   visible: boolean;
-  leftId: NodeId | null;
-  rightId: NodeId | null;
+  deleted: boolean;
 }
 
-export interface Operation {
-  opType: 'insert' | 'delete';
-  siteId: string;
-  clock: number;
-  nodeId: string;
-  char?: string;
-  visible?: boolean;
-  leftId?: string | null;
-  rightId?: string | null;
-  position?: number;
-  timestamp?: string;
-}
-
-export interface CursorInfo {
-  siteId: string;
-  userName: string;
-  cursorPosition: number;
-  selectionStart?: number;
-  selectionEnd?: number;
-  timestamp?: string;
-}
-
-export function nodeIdToString(id: NodeId): string {
-  return `${id[0]}:${id[1]}`;
-}
-
-export function stringToNodeId(s: string): NodeId {
-  const [siteId, clockStr] = s.split(':');
-  return [siteId, parseInt(clockStr, 10)];
-}
-
-export function compareNodeIds(a: NodeId, b: NodeId): number {
-  if (a[0] < b[0]) return -1;
-  if (a[0] > b[0]) return 1;
-  return a[1] - b[1];
-}
+const encoder = new TextEncoder();
 
 export class RGA {
-  private nodes: Map<string, CRDTNode> = new Map();
-  private head: NodeId | null = null;
-  private tail: NodeId | null = null;
-  private siteId: string;
-  private clock: number = 0;
-  private idSet: Set<string> = new Set();
+  private byId = new Map<ElemId, Element>();
+  private children = new Map<ElemId, ElemId[]>();
+  private applied = new Set<ElemId>();
+  private version = new Map<string, number>();
+  private pending = new Map<ElemId, Envelope>();
+  private orphanDeletes = new Set<ElemId>();
+  private orderCache: Element[] | null = null;
 
-  constructor(siteId: string) {
-    this.siteId = siteId;
+  constructor() {
+    this.children.set(HEAD, []);
   }
 
-  getSiteId(): string {
-    return this.siteId;
+  hasApplied(opId: ElemId): boolean {
+    return this.applied.has(opId);
   }
 
-  getClock(): number {
-    return this.clock;
+  apply(env: Envelope): boolean {
+    const changed = this.applyOne(env);
+    const drained = this.drainPending();
+    return changed || drained;
   }
 
-  setClock(clock: number): void {
-    if (clock > this.clock) {
-      this.clock = clock;
+  private depsMet(env: Envelope): boolean {
+    for (const dep of env.deps) {
+      if (dep && !this.byId.has(dep)) return false;
     }
+    return true;
   }
 
-  getHead(): NodeId | null {
-    return this.head;
-  }
-
-  getTail(): NodeId | null {
-    return this.tail;
-  }
-
-  getNode(id: NodeId): CRDTNode | undefined {
-    return this.nodes.get(nodeIdToString(id));
-  }
-
-  hasNode(id: NodeId): boolean {
-    return this.idSet.has(nodeIdToString(id));
-  }
-
-  generateNodeId(): NodeId {
-    this.clock++;
-    return [this.siteId, this.clock];
-  }
-
-  localInsert(char: string, position: number): Operation {
-    const nodeId = this.generateNodeId();
-    const nodeIdStr = nodeIdToString(nodeId);
-
-    let leftId: NodeId | null = null;
-    let rightId: NodeId | null = null;
-
-    if (position === 0) {
-      rightId = this.head;
-    } else {
-      const visibleNodes = this.getVisibleNodes();
-      if (position > visibleNodes.length) {
-        leftId = this.tail;
-      } else {
-        const refNode = visibleNodes[position - 1];
-        leftId = refNode.id;
-        rightId = refNode.rightId;
-      }
+  private applyOne(env: Envelope): boolean {
+    if (this.applied.has(env.opId)) return false; // global dedup
+    if (!this.depsMet(env)) {
+      this.pending.set(env.opId, env);
+      return false;
     }
+    if (env.payload.type === 'insert') this.integrateInsert(env);
+    else if (env.payload.type === 'delete') this.integrateDelete(env);
+    else throw new Error(`unknown op type`);
 
-    const node: CRDTNode = {
-      id: nodeId,
-      char,
-      visible: true,
-      leftId,
-      rightId
-    };
-
-    this.insertNode(node);
-
-    return {
-      opType: 'insert',
-      siteId: this.siteId,
-      clock: nodeId[1],
-      nodeId: nodeIdStr,
-      char,
-      visible: true,
-      leftId: leftId ? nodeIdToString(leftId) : null,
-      rightId: rightId ? nodeIdToString(rightId) : null,
-      position
-    };
+    this.applied.add(env.opId);
+    this.bumpVersion(env.actorId, env.seq);
+    this.pending.delete(env.opId);
+    return true;
   }
 
-  localInsertRange(text: string, position: number): Operation[] {
-    const ops: Operation[] = [];
-    let currentPos = position;
-    for (let i = 0; i < text.length; i++) {
-      const op = this.localInsert(text[i], currentPos);
-      ops.push(op);
-      currentPos++;
-    }
-    return ops;
-  }
-
-  localDelete(position: number): Operation | null {
-    const visibleNodes = this.getVisibleNodes();
-    if (position < 0 || position >= visibleNodes.length) {
-      return null;
-    }
-
-    const node = visibleNodes[position];
-    const nodeIdStr = nodeIdToString(node.id);
-
-    node.visible = false;
-
-    return {
-      opType: 'delete',
-      siteId: this.siteId,
-      clock: this.generateNodeId()[1],
-      nodeId: nodeIdStr,
-      char: node.char,
-      visible: false,
-      position
-    };
-  }
-
-  localDeleteRange(start: number, end: number): Operation[] {
-    const ops: Operation[] = [];
-    for (let i = end - 1; i >= start; i--) {
-      const op = this.localDelete(i);
-      if (op) {
-        ops.push(op);
-      }
-    }
-    return ops;
-  }
-
-  remoteInsert(op: Operation): void {
-    const nodeId = stringToNodeId(op.nodeId);
-    const nodeIdStr = op.nodeId;
-
-    if (this.idSet.has(nodeIdStr)) {
-      return;
-    }
-
-    const leftId = op.leftId ? stringToNodeId(op.leftId) : null;
-    const rightId = op.rightId ? stringToNodeId(op.rightId) : null;
-
-    const node: CRDTNode = {
-      id: nodeId,
-      char: op.char || '',
-      visible: op.visible !== false,
-      leftId,
-      rightId
-    };
-
-    this.insertNode(node);
-
-    if (nodeId[1] > this.clock && nodeId[0] === this.siteId) {
-      this.clock = nodeId[1];
-    }
-  }
-
-  remoteDelete(op: Operation): void {
-    const nodeId = stringToNodeId(op.nodeId);
-    const node = this.nodes.get(nodeIdToString(nodeId));
-    if (node) {
-      node.visible = false;
-    }
-  }
-
-  applyRemoteOp(op: Operation): void {
-    if (op.opType === 'insert') {
-      this.remoteInsert(op);
-    } else if (op.opType === 'delete') {
-      this.remoteDelete(op);
-    }
-  }
-
-  private insertNode(node: CRDTNode): void {
-    const nodeIdStr = nodeIdToString(node.id);
-    if (this.idSet.has(nodeIdStr)) {
-      return;
-    }
-
-    this.nodes.set(nodeIdStr, node);
-    this.idSet.add(nodeIdStr);
-
-    const leftNode = node.leftId ? this.nodes.get(nodeIdToString(node.leftId)) ?? null : null;
-    const rightNode = node.rightId ? this.nodes.get(nodeIdToString(node.rightId)) ?? null : null;
-
-    let insertAfter: CRDTNode | null = leftNode;
-    let insertBefore: CRDTNode | null = rightNode;
-
-    if (leftNode && rightNode) {
-      let current: CRDTNode | null = leftNode.rightId ? this.nodes.get(nodeIdToString(leftNode.rightId)) ?? null : null;
-      while (current && current !== rightNode) {
-        if (compareNodeIds(current.id, node.id) < 0) {
-          insertAfter = current;
-          current = current.rightId ? this.nodes.get(nodeIdToString(current.rightId)) ?? null : null;
-        } else {
-          insertBefore = current;
-          break;
+  private drainPending(): boolean {
+    let changed = false;
+    let progress = true;
+    while (progress) {
+      progress = false;
+      for (const opId of Array.from(this.pending.keys())) {
+        const env = this.pending.get(opId);
+        if (!env) continue;
+        if (this.depsMet(env)) {
+          if (this.applyOne(env)) {
+            changed = true;
+            progress = true;
+          }
         }
       }
     }
+    return changed;
+  }
 
-    if (insertAfter) {
-      insertAfter.rightId = node.id;
-      node.leftId = insertAfter.id;
-    } else {
-      this.head = node.id;
-      node.leftId = null;
+  private integrateInsert(env: Envelope): void {
+    if (env.payload.type !== 'insert') return;
+    const elemId = env.opId;
+    const originLeft = env.payload.originLeft || null;
+    const element: Element = {
+      id: elemId,
+      char: env.payload.char,
+      originLeft,
+      visible: true,
+      deleted: false,
+    };
+    if (this.orphanDeletes.delete(elemId)) {
+      element.visible = false;
+      element.deleted = true;
     }
+    this.byId.set(elemId, element);
+    this.insertChild(originLeft ? originLeft : HEAD, elemId);
+    this.orderCache = null;
+  }
 
-    if (insertBefore) {
-      insertBefore.leftId = node.id;
-      node.rightId = insertBefore.id;
+  private insertChild(parent: ElemId, child: ElemId): void {
+    let siblings = this.children.get(parent);
+    if (!siblings) {
+      siblings = [];
+      this.children.set(parent, siblings);
+    }
+    let pos = 0;
+    while (pos < siblings.length && compareIds(siblings[pos], child) > 0) pos++;
+    siblings.splice(pos, 0, child);
+    if (!this.children.has(child)) this.children.set(child, []);
+  }
+
+  private integrateDelete(env: Envelope): void {
+    if (env.payload.type !== 'delete') return;
+    const target = env.payload.target;
+    const element = this.byId.get(target);
+    if (!element) {
+      this.orphanDeletes.add(target);
+      return;
+    }
+    if (element.visible) {
+      element.visible = false;
+      element.deleted = true;
+      this.orderCache = null;
     } else {
-      this.tail = node.id;
-      node.rightId = null;
+      element.deleted = true;
     }
   }
 
-  getVisibleNodes(): CRDTNode[] {
-    const result: CRDTNode[] = [];
-    let current = this.head;
-    while (current) {
-      const node = this.nodes.get(nodeIdToString(current));
-      if (!node) break;
-      if (node.visible) {
-        result.push(node);
-      }
-      current = node.rightId;
+  private bumpVersion(actorId: string, seq: number): void {
+    if (seq > (this.version.get(actorId) || 0)) this.version.set(actorId, seq);
+  }
+
+  private ordered(): Element[] {
+    if (this.orderCache) return this.orderCache;
+    const result: Element[] = [];
+    const stack: ElemId[] = [...(this.children.get(HEAD) || [])].reverse();
+    while (stack.length) {
+      const cur = stack.pop()!;
+      const elem = this.byId.get(cur);
+      if (!elem) continue;
+      result.push(elem);
+      const kids = this.children.get(cur) || [];
+      for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
     }
+    this.orderCache = result;
     return result;
   }
 
-  getAllNodes(): CRDTNode[] {
-    const result: CRDTNode[] = [];
-    let current = this.head;
-    while (current) {
-      const node = this.nodes.get(nodeIdToString(current));
-      if (!node) break;
-      result.push(node);
-      current = node.rightId;
+  text(): string {
+    let s = '';
+    for (const e of this.ordered()) if (e.visible) s += e.char;
+    return s;
+  }
+
+  visibleIds(): ElemId[] {
+    return this.ordered().filter((e) => e.visible).map((e) => e.id);
+  }
+
+  /** Document-ordered view of every element (incl. tombstones); used by the
+   * review layer to resolve comment/suggestion anchors against stable ids. */
+  orderedElements(): Array<{ id: ElemId; char: string; visible: boolean }> {
+    return this.ordered().map((e) => ({
+      id: e.id,
+      char: e.char,
+      visible: e.visible,
+    }));
+  }
+
+  hasElement(elemId: ElemId): boolean {
+    return this.byId.has(elemId);
+  }
+
+  isVisible(elemId: ElemId): boolean {
+    const e = this.byId.get(elemId);
+    return !!(e && e.visible);
+  }
+
+  versionVector(): Record<string, number> {
+    const out: Record<string, number> = {};
+    this.version.forEach((v, k) => (out[k] = v));
+    return out;
+  }
+
+  pendingCount(): number {
+    return this.pending.size;
+  }
+
+  /** Set of opIds currently buffered awaiting dependencies. */
+  pendingOpIds(): Set<ElemId> {
+    return new Set(this.pending.keys());
+  }
+
+  stateHash(): string {
+    const parts: number[] = [];
+    for (const e of this.ordered()) {
+      for (const b of encoder.encode(e.id)) parts.push(b);
+      parts.push(e.visible ? 1 : 0);
+      for (const b of encoder.encode(e.char)) parts.push(b);
+      parts.push(0x7c); // '|'
     }
-    return result;
+    return sha256Hex(Uint8Array.from(parts));
   }
 
-  getText(): string {
-    return this.getVisibleNodes().map(n => n.char).join('');
+  // ------------------------------------------------------------- cursors
+
+  anchorForIndex(index: number): ElemId | null {
+    const visible = this.ordered().filter((e) => e.visible);
+    if (visible.length === 0) return null;
+    if (index <= 0) return visible[0].id;
+    if (index >= visible.length) return visible[visible.length - 1].id;
+    return visible[index].id;
   }
 
-  getLength(): number {
-    return this.getVisibleNodes().length;
-  }
-
-  getPositionFromNodeId(nodeId: NodeId): number {
-    const visibleNodes = this.getVisibleNodes();
-    const targetIdStr = nodeIdToString(nodeId);
-    for (let i = 0; i < visibleNodes.length; i++) {
-      if (nodeIdToString(visibleNodes[i].id) === targetIdStr) {
-        return i;
-      }
+  resolveCursor(anchor: ElemId | null): number {
+    if (!anchor || !this.byId.has(anchor)) return 0;
+    const ordered = this.ordered();
+    const idx = ordered.findIndex((e) => e.id === anchor);
+    if (idx < 0) return 0;
+    if (ordered[idx].visible) return this.visibleIndexAt(ordered, idx);
+    for (let j = idx + 1; j < ordered.length; j++) {
+      if (ordered[j].visible) return this.visibleIndexAt(ordered, j);
     }
-    return -1;
-  }
-
-  getNodeAtPosition(position: number): CRDTNode | null {
-    const visibleNodes = this.getVisibleNodes();
-    if (position < 0 || position >= visibleNodes.length) {
-      return null;
+    for (let j = idx - 1; j >= 0; j--) {
+      if (ordered[j].visible) return this.visibleIndexAt(ordered, j) + 1;
     }
-    return visibleNodes[position];
+    return 0;
   }
 
-  clone(): RGA {
-    const newRga = new RGA(this.siteId);
-    newRga.clock = this.clock;
-    newRga.head = this.head;
-    newRga.tail = this.tail;
-    this.nodes.forEach((node, key) => {
-      newRga.nodes.set(key, { ...node });
-    });
-    newRga.idSet = new Set(this.idSet);
-    return newRga;
+  private visibleIndexAt(ordered: Element[], idx: number): number {
+    let count = 0;
+    for (let i = 0; i < idx; i++) if (ordered[i].visible) count++;
+    return count;
+  }
+
+  /** Element id of the visible char immediately left of a caret index. */
+  originLeftForIndex(index: number): ElemId | null {
+    const visible = this.ordered().filter((e) => e.visible);
+    if (index <= 0) return null;
+    if (index > visible.length) return visible.length ? visible[visible.length - 1].id : null;
+    return visible[index - 1].id;
+  }
+
+  visibleElementAt(index: number): Element | null {
+    const visible = this.ordered().filter((e) => e.visible);
+    if (index < 0 || index >= visible.length) return null;
+    return visible[index];
+  }
+
+  // ---------------------------------------------------------- snapshots
+
+  snapshot(): any {
+    return {
+      elements: this.ordered().map((e) => ({
+        id: e.id,
+        char: e.char,
+        originLeft: e.originLeft,
+        visible: e.visible,
+        deleted: e.deleted,
+      })),
+      versionVector: this.versionVector(),
+      hash: this.stateHash(),
+    };
+  }
+
+  static fromSnapshot(snap: any): RGA {
+    const rga = new RGA();
+    for (const ed of snap.elements || []) {
+      const elem: Element = {
+        id: ed.id,
+        char: ed.char,
+        originLeft: ed.originLeft || null,
+        visible: ed.visible ?? true,
+        deleted: ed.deleted ?? false,
+      };
+      rga.byId.set(elem.id, elem);
+      const parent = elem.originLeft ? elem.originLeft : HEAD;
+      const kids = rga.children.get(parent) || [];
+      kids.push(elem.id);
+      rga.children.set(parent, kids);
+      if (!rga.children.has(elem.id)) rga.children.set(elem.id, []);
+      rga.applied.add(elem.id);
+    }
+    for (const [k, v] of Object.entries(snap.versionVector || {})) {
+      rga.version.set(k, v as number);
+    }
+    rga.orderCache = null;
+    return rga;
+  }
+
+  /** Reset this replica's state to a snapshot (used on stale reconnect). */
+  loadSnapshot(snap: any): void {
+    this.byId = new Map();
+    this.children = new Map([[HEAD, []]]);
+    this.applied = new Set();
+    this.version = new Map();
+    this.orphanDeletes = new Set();
+    this.orderCache = null;
+    // keep pending: ops still awaiting deps may be satisfied by snapshot
+    const rebuilt = RGA.fromSnapshot(snap);
+    this.byId = (rebuilt as any).byId;
+    this.children = (rebuilt as any).children;
+    this.applied = (rebuilt as any).applied;
+    this.version = (rebuilt as any).version;
+    this.orderCache = null;
+    this.drainPending();
   }
 }

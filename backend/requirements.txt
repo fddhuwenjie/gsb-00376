@@ -4,3 +4,5 @@ websockets==12.0
 aiosqlite==0.19.0
 pydantic==2.5.2
 python-multipart==0.0.6
+pytest==8.3.3
+pytest-asyncio==0.24.0

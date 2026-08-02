@@ -1,144 +1,99 @@
-import { Operation } from '../crdt/rga';
+import { ElemId, Envelope } from '../crdt/envelope';
 
-const STORAGE_PREFIX = 'crdt_editor_';
+const STORAGE_PREFIX = 'crdt_editor_v2_';
 
-export interface OfflineState {
-  siteId: string;
-  clock: number;
-  pendingOps: Operation[];
-  lastSyncTime: string | null;
-  docId: string;
-  localOps: Operation[];
+/**
+ * Durable per-document client state.
+ *
+ * Stores the actor id, the actor's next seq counter, the set of already-created
+ * opIds (for local de-dup on reload) and the unconfirmed operation log.  An op
+ * stays in ``unconfirmed`` until the server acks it (applied *or* duplicate),
+ * so a disconnect / reload can safely replay it — the server + RGA dedup by
+ * opId means replays never duplicate a character.
+ */
+export interface PersistedState {
+  actorId: string;
+  seq: number;
+  unconfirmed: Record<ElemId, Envelope>; // opId -> envelope
+  lastSnapshotVV: Record<string, number>;
 }
 
 export class OfflineStorage {
-  private docId: string;
-  private storageKey: string;
+  private key: string;
 
   constructor(docId: string) {
-    this.docId = docId;
-    this.storageKey = `${STORAGE_PREFIX}${docId}`;
+    this.key = `${STORAGE_PREFIX}${docId}`;
   }
 
-  save(state: Partial<OfflineState>): void {
+  private read(): PersistedState {
     try {
-      const existing = this.load();
-      const merged: OfflineState = {
-        siteId: state.siteId || existing.siteId || this.generateSiteId(),
-        clock: state.clock ?? existing.clock ?? 0,
-        pendingOps: state.pendingOps || existing.pendingOps || [],
-        lastSyncTime: state.lastSyncTime ?? existing.lastSyncTime ?? null,
-        docId: this.docId,
-        localOps: state.localOps || existing.localOps || []
-      };
-      localStorage.setItem(this.storageKey, JSON.stringify(merged));
-    } catch (e) {
-      console.error('Error saving to localStorage:', e);
+      const raw = localStorage.getItem(this.key);
+      if (raw) return JSON.parse(raw) as PersistedState;
+    } catch {
+      /* ignore */
     }
+    return { actorId: '', seq: 0, unconfirmed: {}, lastSnapshotVV: {} };
   }
 
-  load(): Partial<OfflineState> {
+  private write(state: PersistedState): void {
     try {
-      const data = localStorage.getItem(this.storageKey);
-      if (data) {
-        return JSON.parse(data);
-      }
-    } catch (e) {
-      console.error('Error loading from localStorage:', e);
-    }
-    return {};
-  }
-
-  clear(): void {
-    try {
-      localStorage.removeItem(this.storageKey);
-    } catch (e) {
-      console.error('Error clearing localStorage:', e);
+      localStorage.setItem(this.key, JSON.stringify(state));
+    } catch {
+      /* ignore */
     }
   }
 
-  getSiteId(): string {
-    const state = this.load();
-    if (state.siteId) {
-      return state.siteId;
-    }
-    const newSiteId = this.generateSiteId();
-    this.save({ siteId: newSiteId });
-    return newSiteId;
+  getActorId(): string {
+    const s = this.read();
+    if (s.actorId) return s.actorId;
+    const actorId = `actor_${Math.random().toString(36).slice(2, 8)}${Date.now().toString(36)}`;
+    s.actorId = actorId;
+    this.write(s);
+    return actorId;
   }
 
-  getClock(): number {
-    const state = this.load();
-    return state.clock ?? 0;
+  /** Allocate and persist the next monotonic seq for this actor. */
+  nextSeq(): number {
+    const s = this.read();
+    s.seq = (s.seq || 0) + 1;
+    this.write(s);
+    return s.seq;
   }
 
-  setClock(clock: number): void {
-    this.save({ clock });
+  getSeq(): number {
+    return this.read().seq || 0;
   }
 
-  getPendingOps(): Operation[] {
-    const state = this.load();
-    return state.pendingOps || [];
+  addUnconfirmed(env: Envelope): void {
+    const s = this.read();
+    s.unconfirmed[env.opId] = env;
+    this.write(s);
   }
 
-  addPendingOp(op: Operation): void {
-    const ops = this.getPendingOps();
-    ops.push(op);
-    this.save({ pendingOps: ops });
-  }
-
-  addPendingOps(ops: Operation[]): void {
-    const existing = this.getPendingOps();
-    this.save({ pendingOps: [...existing, ...ops] });
-  }
-
-  removePendingOps(clocks: number[]): void {
-    const clockSet = new Set(clocks);
-    const ops = this.getPendingOps().filter(op => !clockSet.has(op.clock));
-    this.save({ pendingOps: ops });
-  }
-
-  clearPendingOps(): void {
-    this.save({ pendingOps: [] });
-  }
-
-  getLocalOps(): Operation[] {
-    const state = this.load();
-    return state.localOps || [];
-  }
-
-  addLocalOp(op: Operation): void {
-    const ops = this.getLocalOps();
-    ops.push(op);
-    this.save({ localOps: ops });
-  }
-
-  addLocalOps(ops: Operation[]): void {
-    const existing = this.getLocalOps();
-    this.save({ localOps: [...existing, ...ops] });
-  }
-
-  getLastSyncTime(): string | null {
-    const state = this.load();
-    return state.lastSyncTime || null;
-  }
-
-  setLastSyncTime(time: string): void {
-    this.save({ lastSyncTime: time });
-  }
-
-  private generateSiteId(): string {
-    return `${Date.now().toString(36)}_${Math.random().toString(36).substr(2, 9)}`;
-  }
-}
-
-export function getAllStoredDocs(): string[] {
-  const docs: string[] = [];
-  for (let i = 0; i < localStorage.length; i++) {
-    const key = localStorage.key(i);
-    if (key && key.startsWith(STORAGE_PREFIX)) {
-      docs.push(key.slice(STORAGE_PREFIX.length));
+  confirm(opId: ElemId): void {
+    const s = this.read();
+    if (s.unconfirmed[opId]) {
+      delete s.unconfirmed[opId];
+      this.write(s);
     }
   }
-  return docs;
+
+  getUnconfirmed(): Envelope[] {
+    const s = this.read();
+    return Object.values(s.unconfirmed);
+  }
+
+  unconfirmedOpIds(): Set<ElemId> {
+    return new Set(Object.keys(this.read().unconfirmed));
+  }
+
+  setSnapshotVV(vv: Record<string, number>): void {
+    const s = this.read();
+    s.lastSnapshotVV = vv;
+    this.write(s);
+  }
+
+  getSnapshotVV(): Record<string, number> {
+    return this.read().lastSnapshotVV || {};
+  }
 }

@@ -1,21 +1,39 @@
+"""FastAPI application: REST + WebSocket entry points for the CRDT editor.
+
+WebSocket protocol (all messages are JSON objects with a ``type`` field):
+
+Client -> Server
+    hello   {actorId, userName, versionVector}   join / rejoin
+    op      {envelope}                            submit one operation envelope
+    batch   {operations: [envelope, ...]}         submit many (offline flush)
+    cursor  {anchor}                              move caret (anchored to opId)
+    compact {}                                    request tombstone compaction
+    ping    {t}
+
+Server -> Client
+    sync    {mode, snapshot?, operations, versionVector, hash, watermark, epoch}
+    op      {envelope}                            relay a peer op
+    ack     {opId, status, watermark}             confirm an op (status applied|duplicate)
+    cursor  {actorId, userName, anchor}
+    presence{actors}                              connected actor map
+    compacted {removedTombstones, prunedOps, versionVector, hash}
+    pong    {t}
+"""
+
+from __future__ import annotations
+
 import json
 import logging
-from typing import Optional
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
 
-from database import (
-    init_db,
-    get_or_create_doc,
-    store_operation,
-    get_operations_since,
-    get_operations_until,
-    store_cursor,
-    get_active_cursors,
-    get_doc_timeline
-)
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+
+import database as db
 from connection_manager import manager
+from document_service import service
+from envelope import Envelope
+from workspace_service import workspace_service
+from review_service import review_service
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -31,49 +49,10 @@ app.add_middleware(
 )
 
 
-class HelloMessage(BaseModel):
-    type: str = "hello"
-    siteId: str
-    userName: str
-    docId: str
-    lastSyncTime: Optional[str] = None
-
-
-class OperationMessage(BaseModel):
-    type: str = "op"
-    siteId: str
-    docId: str
-    clock: int
-    opType: str
-    nodeId: str
-    char: Optional[str] = None
-    visible: bool = True
-    leftId: Optional[str] = None
-    rightId: Optional[str] = None
-    position: Optional[int] = None
-
-
-class CursorMessage(BaseModel):
-    type: str = "cursor"
-    siteId: str
-    docId: str
-    userName: str
-    cursorPosition: int
-    selectionStart: Optional[int] = None
-    selectionEnd: Optional[int] = None
-
-
-class BatchOperationMessage(BaseModel):
-    type: str = "batch_ops"
-    siteId: str
-    docId: str
-    operations: list
-
-
 @app.on_event("startup")
-async def startup():
-    await init_db()
-    logger.info("Database initialized")
+async def _startup() -> None:
+    await db.init_db()
+    logger.info("database initialised")
 
 
 @app.get("/")
@@ -83,181 +62,397 @@ async def root():
 
 @app.get("/api/docs/{doc_id}")
 async def get_document(doc_id: str):
-    await get_or_create_doc(doc_id)
-    ops = await get_operations_since(doc_id)
-    cursors = await get_active_cursors(doc_id)
-    timeline = await get_doc_timeline(doc_id)
-    return {
-        "docId": doc_id,
-        "operations": ops,
-        "cursors": cursors,
-        "timeline": timeline
-    }
+    st = await service.state(doc_id)
+    return {"docId": doc_id, **st}
 
 
-@app.get("/api/docs/{doc_id}/history")
-async def get_document_history(doc_id: str, until: str):
-    ops = await get_operations_until(doc_id, until)
-    return {
-        "docId": doc_id,
-        "until": until,
-        "operations": ops
-    }
+@app.get("/api/docs/{doc_id}/snapshot")
+async def get_snapshot(doc_id: str):
+    await service.load(doc_id)
+    snap = await db.get_latest_snapshot(doc_id)
+    return {"docId": doc_id, "snapshot": snap}
 
 
-@app.get("/api/docs/{doc_id}/timeline")
-async def get_timeline(doc_id: str):
-    timeline = await get_doc_timeline(doc_id)
-    return {
-        "docId": doc_id,
-        "timeline": timeline
-    }
+@app.post("/api/docs/{doc_id}/compact")
+async def compact_document(doc_id: str):
+    result = await service.compact(doc_id)
+    await manager.broadcast(doc_id, {"type": "compacted", **result})
+    return {"docId": doc_id, **result}
+
+
+async def _send_sync(doc_id: str, actor_id: str, epoch: int, client_vv) -> None:
+    payload = await service.sync_payload(doc_id, client_vv)
+    payload["type"] = "sync"
+    payload["epoch"] = epoch
+    await manager.send(doc_id, actor_id, payload)
 
 
 @app.websocket("/ws/{doc_id}")
 async def websocket_endpoint(websocket: WebSocket, doc_id: str):
-    site_id = None
-    user_name = None
+    await websocket.accept()
+    actor_id: str | None = None
+    epoch = 0
 
     try:
-        await websocket.accept()
         while True:
-            data = await websocket.receive_text()
+            raw = await websocket.receive_text()
             try:
-                message = json.loads(data)
+                msg = json.loads(raw)
             except json.JSONDecodeError:
-                logger.error(f"Invalid JSON: {data}")
+                logger.warning("invalid JSON: %s", raw[:200])
                 continue
 
-            msg_type = message.get("type")
+            mtype = msg.get("type")
 
-            if msg_type == "hello":
-                site_id = message.get("siteId")
-                user_name = message.get("userName", "Anonymous")
-                last_sync_time = message.get("lastSyncTime")
-
-                await get_or_create_doc(doc_id)
-                await manager.connect(doc_id, site_id, user_name, websocket)
-
-                ops = await get_operations_since(doc_id, last_sync_time)
-                cursors = await get_active_cursors(doc_id, exclude_site_id=site_id)
-
-                welcome_msg = {
-                    "type": "welcome",
-                    "docId": doc_id,
-                    "siteId": site_id,
-                    "operations": ops,
-                    "cursors": cursors,
-                    "connectedSites": manager.get_connected_sites(doc_id)
-                }
-                await manager.send_to_site(doc_id, site_id, welcome_msg)
-
-                await manager.broadcast(doc_id, {
-                    "type": "site_joined",
-                    "siteId": site_id,
-                    "userName": user_name,
-                    "connectedSites": manager.get_connected_sites(doc_id)
-                }, exclude_site_id=site_id)
-
-            elif msg_type == "op":
-                if not site_id:
+            if mtype == "hello":
+                actor_id = msg.get("actorId")
+                user_name = msg.get("userName", "Anonymous")
+                if not actor_id:
                     continue
+                epoch = manager.next_epoch(doc_id, actor_id)
+                manager.register(doc_id, actor_id, epoch, user_name, websocket)
 
-                try:
-                    await store_operation(
-                        doc_id=doc_id,
-                        site_id=message["siteId"],
-                        clock=message["clock"],
-                        op_type=message["opType"],
-                        node_id=message["nodeId"],
-                        char=message.get("char"),
-                        visible=message.get("visible", True),
-                        left_id=message.get("leftId"),
-                        right_id=message.get("rightId"),
-                        position=message.get("position")
-                    )
+                await _send_sync(doc_id, actor_id, epoch, msg.get("versionVector"))
 
-                    await manager.broadcast(doc_id, message, exclude_site_id=message["siteId"])
+                await manager.broadcast(
+                    doc_id,
+                    {"type": "presence", "actors": manager.connected_actors(doc_id)},
+                )
+                continue
 
-                except Exception as e:
-                    logger.error(f"Error storing operation: {e}")
-                    if "UNIQUE constraint failed" in str(e):
-                        await manager.send_to_site(doc_id, message["siteId"], {
-                            "type": "op_ack",
-                            "clock": message["clock"],
-                            "status": "duplicate",
-                            "nodeId": message["nodeId"]
-                        })
-                    else:
-                        raise
+            # Everything below requires an active, current registration.
+            if not actor_id or not manager.is_current(doc_id, actor_id, epoch):
+                continue
 
-            elif msg_type == "batch_ops":
-                if not site_id:
-                    continue
+            if mtype == "op":
+                await _handle_ops(doc_id, actor_id, [msg.get("envelope") or msg])
 
-                operations = message.get("operations", [])
-                results = []
+            elif mtype == "batch":
+                await _handle_ops(doc_id, actor_id, msg.get("operations", []))
 
-                for op in operations:
-                    try:
-                        await store_operation(
-                            doc_id=doc_id,
-                            site_id=op["siteId"],
-                            clock=op["clock"],
-                            op_type=op["opType"],
-                            node_id=op["nodeId"],
-                            char=op.get("char"),
-                            visible=op.get("visible", True),
-                            left_id=op.get("leftId"),
-                            right_id=op.get("rightId"),
-                            position=op.get("position")
-                        )
-                        results.append({"clock": op["clock"], "status": "ok", "nodeId": op["nodeId"]})
-
-                        await manager.broadcast(doc_id, op, exclude_site_id=op["siteId"])
-
-                    except Exception as e:
-                        if "UNIQUE constraint failed" in str(e):
-                            results.append({"clock": op["clock"], "status": "duplicate", "nodeId": op["nodeId"]})
-                        else:
-                            logger.error(f"Error in batch operation: {e}")
-                            results.append({"clock": op["clock"], "status": "error", "nodeId": op["nodeId"]})
-
-                await manager.send_to_site(doc_id, message["siteId"], {
-                    "type": "batch_ack",
-                    "results": results
-                })
-
-            elif msg_type == "cursor":
-                if not site_id:
-                    continue
-
-                await store_cursor(
-                    doc_id=doc_id,
-                    site_id=message["siteId"],
-                    user_name=message.get("userName", "Anonymous"),
-                    cursor_position=message["cursorPosition"],
-                    selection_start=message.get("selectionStart"),
-                    selection_end=message.get("selectionEnd")
+            elif mtype == "cursor":
+                anchor = msg.get("anchor")
+                user_name = manager.connected_actors(doc_id).get(actor_id, "Anonymous")
+                await db.store_cursor(doc_id, actor_id, user_name, anchor)
+                await manager.broadcast(
+                    doc_id,
+                    {
+                        "type": "cursor",
+                        "actorId": actor_id,
+                        "userName": user_name,
+                        "anchor": anchor,
+                    },
+                    exclude_actor_id=actor_id,
                 )
 
-                await manager.broadcast(doc_id, message, exclude_site_id=message["siteId"])
+            elif mtype == "compact":
+                result = await service.compact(doc_id)
+                await manager.broadcast(doc_id, {"type": "compacted", **result})
 
-            elif msg_type == "ping":
-                await manager.send_to_site(doc_id, site_id, {"type": "pong", "timestamp": message.get("timestamp")})
+            elif mtype == "ping":
+                await manager.send(doc_id, actor_id, {"type": "pong", "t": msg.get("t")})
 
             else:
-                logger.warning(f"Unknown message type: {msg_type}")
+                logger.warning("unknown message type: %s", mtype)
 
     except WebSocketDisconnect:
-        if site_id:
-            manager.disconnect(doc_id, site_id)
-            await manager.broadcast(doc_id, {
-                "type": "site_left",
-                "siteId": site_id,
-                "connectedSites": manager.get_connected_sites(doc_id)
-            })
-    except Exception as e:
-        logger.error(f"WebSocket error: {e}")
-        if site_id:
-            manager.disconnect(doc_id, site_id)
+        pass
+    except Exception as e:  # pragma: no cover
+        logger.error("websocket error: %s", e)
+    finally:
+        if actor_id:
+            manager.unregister(doc_id, actor_id, epoch)
+            await manager.broadcast(
+                doc_id,
+                {"type": "presence", "actors": manager.connected_actors(doc_id)},
+            )
+
+
+async def _handle_ops(doc_id: str, actor_id: str, raw_ops: list) -> None:
+    """Ingest a list of envelope dicts from ``actor_id`` and relay/ack them."""
+    for raw in raw_ops:
+        try:
+            env = Envelope.from_dict(raw)
+        except (ValueError, KeyError) as e:
+            logger.warning("rejecting malformed envelope: %s", e)
+            continue
+
+        result = await service.ingest(doc_id, env)
+
+        await manager.send(
+            doc_id,
+            actor_id,
+            {
+                "type": "ack",
+                "opId": env.op_id,
+                "status": result["status"],
+                "watermark": result["watermark"],
+            },
+        )
+
+        if result["status"] == "applied":
+            await manager.broadcast(
+                doc_id,
+                {"type": "op", "envelope": env.to_dict()},
+                exclude_actor_id=actor_id,
+            )
+
+
+# ============================================================================
+# Multi-document atomic transactions (workspace)
+# ============================================================================
+
+
+@app.get("/api/workspaces/{workspace_id}")
+async def get_workspace(workspace_id: str):
+    st = await workspace_service.state(workspace_id)
+    return {"workspaceId": workspace_id, **st}
+
+
+@app.websocket("/ws/workspace/{workspace_id}")
+async def workspace_websocket(websocket: WebSocket, workspace_id: str):
+    """WebSocket for multi-document atomic transactions.
+
+    Client -> Server: hello{actorId,userName,versionVector}, txn{operations},
+                       txn_cancel{transactionId}, ping{t}
+    Server -> Client: sync{...}, txn{operations}, txn_cancelled{transactionId},
+                      ack{results,watermark,...}, presence{actors}, pong
+    """
+    await websocket.accept()
+    actor_id: str | None = None
+    epoch = 0
+
+    try:
+        while True:
+            raw = await websocket.receive_text()
+            try:
+                msg = json.loads(raw)
+            except json.JSONDecodeError:
+                logger.warning("invalid JSON: %s", raw[:200])
+                continue
+
+            mtype = msg.get("type")
+
+            if mtype == "hello":
+                actor_id = msg.get("actorId")
+                user_name = msg.get("userName", "Anonymous")
+                if not actor_id:
+                    continue
+                epoch = manager.next_epoch(workspace_id, actor_id)
+                manager.register(workspace_id, actor_id, epoch, user_name, websocket)
+
+                payload = await workspace_service.sync_payload(
+                    workspace_id, msg.get("versionVector")
+                )
+                payload["type"] = "sync"
+                payload["epoch"] = epoch
+                await manager.send(workspace_id, actor_id, payload)
+
+                await manager.broadcast(
+                    workspace_id,
+                    {"type": "presence", "actors": manager.connected_actors(workspace_id)},
+                )
+                continue
+
+            if not actor_id or not manager.is_current(workspace_id, actor_id, epoch):
+                continue
+
+            if mtype == "txn":
+                await _handle_transaction(workspace_id, actor_id, msg.get("operations", []))
+
+            elif mtype == "txn_cancel":
+                txid = msg.get("transactionId")
+                if not txid:
+                    continue
+                result = await workspace_service.cancel_transaction(workspace_id, txid)
+                await manager.broadcast(
+                    workspace_id, {"type": "txn_cancelled", **result}
+                )
+
+            elif mtype == "ping":
+                await manager.send(
+                    workspace_id, actor_id, {"type": "pong", "t": msg.get("t")}
+                )
+            else:
+                logger.warning("unknown workspace message type: %s", mtype)
+
+    except WebSocketDisconnect:
+        pass
+    except Exception as e:  # pragma: no cover
+        logger.error("workspace websocket error: %s", e)
+    finally:
+        if actor_id:
+            manager.unregister(workspace_id, actor_id, epoch)
+            await manager.broadcast(
+                workspace_id,
+                {"type": "presence", "actors": manager.connected_actors(workspace_id)},
+            )
+
+
+async def _handle_transaction(workspace_id: str, actor_id: str, raw_ops: list) -> None:
+    """Ingest one atomic command (a set of member envelopes) and relay it."""
+    envs = []
+    for raw in raw_ops:
+        try:
+            envs.append(Envelope.from_dict(raw))
+        except (ValueError, KeyError) as e:
+            logger.warning("rejecting malformed workspace envelope: %s", e)
+    if not envs:
+        return
+
+    result = await workspace_service.ingest_transaction(workspace_id, envs)
+
+    await manager.send(
+        workspace_id,
+        actor_id,
+        {
+            "type": "ack",
+            "results": result["results"],
+            "watermark": result["watermark"],
+            "transactionId": result["transactionId"],
+            "committed": result["committed"],
+            "transactionHash": result["transactionHash"],
+        },
+    )
+
+    # Relay the whole set to peers so they run the identical commit fixpoint.
+    applied = [
+        env.to_dict()
+        for env, r in zip(envs, result["results"])
+        if r["status"] == "applied"
+    ]
+    if applied:
+        await manager.broadcast(
+            workspace_id,
+            {"type": "txn", "operations": applied},
+            exclude_actor_id=actor_id,
+        )
+
+
+# ============================================================================
+# Review layer: comments & suggested edits
+# ============================================================================
+
+
+@app.get("/api/reviews/{review_id}")
+async def get_review(review_id: str):
+    st = await review_service.state(review_id)
+    return {"reviewId": review_id, **st}
+
+
+@app.post("/api/reviews/{review_id}/compact")
+async def compact_review(review_id: str):
+    result = await review_service.compact(review_id)
+    await manager.broadcast(review_id, {"type": "compacted", **result})
+    return {"reviewId": review_id, **result}
+
+
+@app.websocket("/ws/review/{review_id}")
+async def review_websocket(websocket: WebSocket, review_id: str):
+    """WebSocket for comments & suggested edits.
+
+    Client -> Server: hello{actorId,userName,versionVector}, review{operations},
+                       ping{t}
+    Server -> Client: sync{...}, review{operations}, ack{results,watermark,
+                      reviewHash}, presence{actors}, compacted{...}, pong
+    """
+    await websocket.accept()
+    actor_id: str | None = None
+    epoch = 0
+
+    try:
+        while True:
+            raw = await websocket.receive_text()
+            try:
+                msg = json.loads(raw)
+            except json.JSONDecodeError:
+                logger.warning("invalid JSON: %s", raw[:200])
+                continue
+
+            mtype = msg.get("type")
+
+            if mtype == "hello":
+                actor_id = msg.get("actorId")
+                user_name = msg.get("userName", "Anonymous")
+                if not actor_id:
+                    continue
+                epoch = manager.next_epoch(review_id, actor_id)
+                manager.register(review_id, actor_id, epoch, user_name, websocket)
+
+                payload = await review_service.sync_payload(
+                    review_id, msg.get("versionVector")
+                )
+                payload["type"] = "sync"
+                payload["epoch"] = epoch
+                await manager.send(review_id, actor_id, payload)
+
+                await manager.broadcast(
+                    review_id,
+                    {"type": "presence", "actors": manager.connected_actors(review_id)},
+                )
+                continue
+
+            if not actor_id or not manager.is_current(review_id, actor_id, epoch):
+                continue
+
+            if mtype == "review":
+                await _handle_review(review_id, actor_id, msg.get("operations", []))
+
+            elif mtype == "compact":
+                result = await review_service.compact(review_id)
+                await manager.broadcast(review_id, {"type": "compacted", **result})
+
+            elif mtype == "ping":
+                await manager.send(
+                    review_id, actor_id, {"type": "pong", "t": msg.get("t")}
+                )
+            else:
+                logger.warning("unknown review message type: %s", mtype)
+
+    except WebSocketDisconnect:
+        pass
+    except Exception as e:  # pragma: no cover
+        logger.error("review websocket error: %s", e)
+    finally:
+        if actor_id:
+            manager.unregister(review_id, actor_id, epoch)
+            await manager.broadcast(
+                review_id,
+                {"type": "presence", "actors": manager.connected_actors(review_id)},
+            )
+
+
+async def _handle_review(review_id: str, actor_id: str, raw_ops: list) -> None:
+    envs = []
+    for raw in raw_ops:
+        try:
+            envs.append(Envelope.from_dict(raw))
+        except (ValueError, KeyError) as e:
+            logger.warning("rejecting malformed review envelope: %s", e)
+    if not envs:
+        return
+
+    result = await review_service.ingest(review_id, envs)
+
+    await manager.send(
+        review_id,
+        actor_id,
+        {
+            "type": "ack",
+            "results": result["results"],
+            "watermark": result["watermark"],
+            "reviewHash": result["reviewHash"],
+        },
+    )
+
+    applied = [
+        env.to_dict()
+        for env, r in zip(envs, result["results"])
+        if r["status"] == "applied"
+    ]
+    if applied:
+        await manager.broadcast(
+            review_id,
+            {"type": "review", "operations": applied},
+            exclude_actor_id=actor_id,
+        )

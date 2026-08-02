@@ -1,305 +1,295 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
-import { RGA, Operation, CursorInfo, nodeIdToString } from '../crdt/rga';
-import { WebSocketClient, ConnectionStatus } from '../network/websocket';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { RGA } from '../crdt/rga';
+import {
+  ElemId,
+  Envelope,
+  makeDelete,
+  makeInsert,
+} from '../crdt/envelope';
+import {
+  AckMessage,
+  ConnectionStatus,
+  SyncMessage,
+  WebSocketClient,
+} from '../network/websocket';
 import { OfflineStorage } from '../network/offline';
-import { getApiUrl } from '../config/api';
+
+export type { ConnectionStatus } from '../network/websocket';
 
 export interface UseEditorOptions {
   docId: string;
   userName: string;
 }
 
+/** Lifecycle state of each op the local actor has authored. */
+export type OpState = 'unconfirmed' | 'confirmed' | 'pending' | 'deduped';
+
+export interface RemoteCursor {
+  actorId: string;
+  userName: string;
+  anchor: ElemId | null;
+  index: number; // resolved visible index
+}
+
 export interface UseEditorReturn {
   text: string;
-  rga: RGA | null;
   insertText: (text: string, position: number) => void;
   deleteRange: (start: number, end: number) => void;
-  cursors: Map<string, CursorInfo>;
-  connectedSites: Map<string, string>;
+  cursors: Map<string, RemoteCursor>;
+  connectedActors: Map<string, string>;
   connectionStatus: ConnectionStatus;
-  pendingOpsCount: number;
-  sendCursorPosition: (position: number, selectionStart?: number, selectionEnd?: number) => void;
-  historyText: string | null;
-  isReplaying: boolean;
-  startReplay: (timestamp: string) => Promise<void>;
-  stopReplay: () => void;
-  getAllOperations: () => Operation[];
-  siteId: string;
+  opStates: Record<OpState, number>;
+  versionVector: Record<string, number>;
+  stateHash: string;
+  watermark: Record<string, number>;
+  sendCursorPosition: (index: number) => void;
+  requestCompaction: () => void;
+  actorId: string;
 }
 
 export function useEditor({ docId, userName }: UseEditorOptions): UseEditorReturn {
   const [text, setText] = useState('');
-  const [rga, setRga] = useState<RGA | null>(null);
-  const [cursors, setCursors] = useState<Map<string, CursorInfo>>(new Map());
-  const [connectedSites, setConnectedSites] = useState<Map<string, string>>(new Map());
+  const [cursors, setCursors] = useState<Map<string, RemoteCursor>>(new Map());
+  const [connectedActors, setConnectedActors] = useState<Map<string, string>>(new Map());
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('disconnected');
-  const [pendingOpsCount, setPendingOpsCount] = useState(0);
-  const [historyText, setHistoryText] = useState<string | null>(null);
-  const [isReplaying, setIsReplaying] = useState(false);
+  const [opStates, setOpStates] = useState<Record<OpState, number>>({
+    unconfirmed: 0,
+    confirmed: 0,
+    pending: 0,
+    deduped: 0,
+  });
+  const [versionVector, setVersionVector] = useState<Record<string, number>>({});
+  const [stateHash, setStateHash] = useState('');
+  const [watermark, setWatermark] = useState<Record<string, number>>({});
 
-  const rgaRef = useRef<RGA | null>(null);
-  const wsClientRef = useRef<WebSocketClient | null>(null);
+  const rgaRef = useRef<RGA>(new RGA());
+  const wsRef = useRef<WebSocketClient | null>(null);
   const storageRef = useRef<OfflineStorage | null>(null);
-  const siteIdRef = useRef<string>('');
-  const allOpsRef = useRef<Operation[]>([]);
-  const cursorThrottleRef = useRef<number | null>(null);
-  const lastCursorSentRef = useRef<{ position: number; selectionStart?: number; selectionEnd?: number } | null>(null);
+  const actorIdRef = useRef<string>('');
+  // per-op confirmation status for the timeline (opId -> state)
+  const opStatusRef = useRef<Map<ElemId, OpState>>(new Map());
+  const dedupCountRef = useRef(0);
+
+  const refreshDerived = useCallback(() => {
+    const rga = rgaRef.current;
+    setText(rga.text());
+    setVersionVector(rga.versionVector());
+    setStateHash(rga.stateHash());
+    recomputeOpStates();
+    recomputeCursors();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const recomputeOpStates = useCallback(() => {
+    const rga = rgaRef.current;
+    const pendingIds = rga.pendingOpIds();
+    let unconfirmed = 0;
+    let confirmed = 0;
+    let pending = 0;
+    opStatusRef.current.forEach((state, opId) => {
+      if (pendingIds.has(opId)) {
+        pending++;
+      } else if (state === 'confirmed') {
+        confirmed++;
+      } else {
+        unconfirmed++;
+      }
+    });
+    setOpStates({
+      unconfirmed,
+      confirmed,
+      pending,
+      deduped: dedupCountRef.current,
+    });
+  }, []);
+
+  const recomputeCursors = useCallback(() => {
+    const rga = rgaRef.current;
+    setCursors((prev) => {
+      const next = new Map<string, RemoteCursor>();
+      prev.forEach((c, actorId) => {
+        next.set(actorId, { ...c, index: rga.resolveCursor(c.anchor) });
+      });
+      return next;
+    });
+  }, []);
 
   useEffect(() => {
     const storage = new OfflineStorage(docId);
     storageRef.current = storage;
+    const actorId = storage.getActorId();
+    actorIdRef.current = actorId;
 
-    const siteId = storage.getSiteId();
-    siteIdRef.current = siteId;
+    const rga = new RGA();
+    rgaRef.current = rga;
 
-    const initialClock = storage.getClock();
-    const rgaInstance = new RGA(siteId);
-    if (initialClock > 0) {
-      rgaInstance.setClock(initialClock);
+    // Re-apply any unconfirmed local ops so offline edits survive reload.
+    for (const env of storage.getUnconfirmed()) {
+      rga.apply(env);
+      opStatusRef.current.set(env.opId, 'unconfirmed');
     }
-    rgaRef.current = rgaInstance;
-    setRga(rgaInstance);
+    refreshDerived();
 
-    const localOps = storage.getLocalOps();
-    localOps.forEach(op => {
-      rgaInstance.applyRemoteOp(op);
-    });
-    setText(rgaInstance.getText());
-    setPendingOpsCount(storage.getPendingOps().length);
+    const ws = new WebSocketClient(
+      docId,
+      actorId,
+      userName,
+      () => rgaRef.current.versionVector(),
+      {
+        onSync: (m: SyncMessage) => {
+          const rga = rgaRef.current;
+          if (m.mode === 'snapshot' && m.snapshot) {
+            // Stale reconnect: reset to the authoritative snapshot, then layer
+            // extra ops + replay our still-unconfirmed local ops.
+            rga.loadSnapshot(m.snapshot);
+            storage.setSnapshotVV(m.snapshot.versionVector || {});
+          }
+          for (const env of m.operations) rga.apply(env);
+          // Replay unconfirmed local ops (dedup by opId keeps this safe).
+          for (const env of storage.getUnconfirmed()) rga.apply(env);
+          setWatermark(m.watermark || {});
+          refreshDerived();
+          // Flush unconfirmed ops to the (new) socket.
+          const unconfirmed = storage.getUnconfirmed();
+          if (unconfirmed.length > 0) ws.sendBatch(unconfirmed);
+        },
 
-    const wsClient = new WebSocketClient(docId, siteId, userName, {
-      onWelcome: (data) => {
-        data.operations.forEach(op => {
-          rgaInstance.applyRemoteOp(op);
-          allOpsRef.current.push(op);
-        });
+        onOp: (env: Envelope) => {
+          rgaRef.current.apply(env);
+          refreshDerived();
+        },
 
-        const pendingOps = storage.getPendingOps();
-        pendingOps.forEach(op => {
-          rgaInstance.applyRemoteOp(op);
-        });
+        onAck: (m: AckMessage) => {
+          if (m.status === 'duplicate') {
+            if (opStatusRef.current.get(m.opId) !== 'confirmed') {
+              dedupCountRef.current += 1;
+            }
+          }
+          opStatusRef.current.set(m.opId, 'confirmed');
+          storage.confirm(m.opId);
+          setWatermark(m.watermark || {});
+          recomputeOpStates();
+        },
 
-        setText(rgaInstance.getText());
-        storage.setClock(rgaInstance.getClock());
-        storage.setLastSyncTime(new Date().toISOString());
-
-        data.cursors.forEach(cursor => {
-          setCursors(prev => {
+        onCursor: (c) => {
+          setCursors((prev) => {
             const next = new Map(prev);
-            next.set(cursor.siteId, cursor);
+            next.set(c.actorId, {
+              actorId: c.actorId,
+              userName: c.userName,
+              anchor: c.anchor,
+              index: rgaRef.current.resolveCursor(c.anchor),
+            });
             return next;
           });
-        });
+        },
 
-        const sites = new Map<string, string>();
-        Object.entries(data.connectedSites).forEach(([id, name]) => sites.set(id, name));
-        setConnectedSites(sites);
+        onPresence: (actors) => {
+          const map = new Map<string, string>();
+          Object.entries(actors).forEach(([id, name]) => map.set(id, name));
+          setConnectedActors(map);
+          setCursors((prev) => {
+            const next = new Map(prev);
+            next.forEach((_, id) => {
+              if (!map.has(id)) next.delete(id);
+            });
+            return next;
+          });
+        },
 
-        const opsToSend = storage.getPendingOps();
-        if (opsToSend.length > 0) {
-          wsClient.sendBatchOperations(opsToSend);
-        }
-      },
+        onCompacted: (m) => {
+          setVersionVector(m.versionVector || {});
+        },
 
-      onOperation: (op) => {
-        rgaInstance.applyRemoteOp(op);
-        allOpsRef.current.push(op);
-        setText(rgaInstance.getText());
-        storage.setClock(rgaInstance.getClock());
-        storage.addLocalOp(op);
-        storage.setLastSyncTime(op.timestamp || new Date().toISOString());
-      },
-
-      onCursor: (cursor) => {
-        setCursors(prev => {
-          const next = new Map(prev);
-          next.set(cursor.siteId, cursor);
-          return next;
-        });
-      },
-
-      onSiteJoined: (data) => {
-        setConnectedSites(prev => {
-          const next = new Map(prev);
-          next.set(data.siteId, data.userName);
-          return next;
-        });
-      },
-
-      onSiteLeft: (data) => {
-        setConnectedSites(prev => {
-          const next = new Map(prev);
-          next.delete(data.siteId);
-          return next;
-        });
-        setCursors(prev => {
-          const next = new Map(prev);
-          next.delete(data.siteId);
-          return next;
-        });
-      },
-
-      onBatchAck: (data) => {
-        const ackClocks = data.results.filter(r => r.status === 'ok' || r.status === 'duplicate').map(r => r.clock);
-        storage.removePendingOps(ackClocks);
-        setPendingOpsCount(storage.getPendingOps().length);
-      },
-
-      onOpAck: (data) => {
-        if (data.status === 'ok' || data.status === 'duplicate') {
-          storage.removePendingOps([data.clock]);
-          setPendingOpsCount(storage.getPendingOps().length);
-        }
-      },
-
-      onStatusChange: (status) => {
-        setConnectionStatus(status);
-        if (status === 'connected') {
-          const pendingOps = storage.getPendingOps();
-          setPendingOpsCount(pendingOps.length);
-        }
+        onStatus: (s) => setConnectionStatus(s),
       }
-    });
+    );
 
-    const lastSync = storage.getLastSyncTime();
-    if (lastSync) {
-      wsClient.setLastSyncTime(lastSync);
-    }
-    wsClient.connect();
-    wsClientRef.current = wsClient;
+    ws.connect();
+    wsRef.current = ws;
 
     return () => {
-      wsClient.disconnect();
-      if (cursorThrottleRef.current) {
-        window.clearTimeout(cursorThrottleRef.current);
-      }
+      ws.disconnect();
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [docId, userName]);
 
-  const insertText = useCallback((text: string, position: number) => {
-    const rga = rgaRef.current;
-    const wsClient = wsClientRef.current;
+  const submit = useCallback((envs: Envelope[]) => {
     const storage = storageRef.current;
-    if (!rga || !wsClient || !storage) return;
-
-    let ops: Operation[];
-    if (text.length === 1) {
-      const op = rga.localInsert(text, position);
-      ops = [op];
-    } else {
-      ops = rga.localInsertRange(text, position);
+    const ws = wsRef.current;
+    if (!storage || envs.length === 0) return;
+    for (const env of envs) {
+      storage.addUnconfirmed(env);
+      opStatusRef.current.set(env.opId, 'unconfirmed');
     }
-
-    setText(rga.getText());
-    storage.setClock(rga.getClock());
-
-    ops.forEach(op => {
-      storage.addLocalOp(op);
-      storage.addPendingOp(op);
-    });
-
-    setPendingOpsCount(storage.getPendingOps().length);
-
-    if (connectionStatus === 'connected') {
-      wsClient.sendBatchOperations(ops);
+    refreshDerived();
+    if (ws && ws.getStatus() === 'connected') {
+      ws.sendBatch(envs);
     }
-  }, [connectionStatus]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const insertText = useCallback((value: string, position: number) => {
+    const rga = rgaRef.current;
+    const storage = storageRef.current;
+    if (!storage) return;
+    const envs: Envelope[] = [];
+    let originLeft = rga.originLeftForIndex(position);
+    for (const ch of value) {
+      const seq = storage.nextSeq();
+      const env = makeInsert(docId, actorIdRef.current, seq, ch, originLeft);
+      rga.apply(env);
+      envs.push(env);
+      originLeft = env.opId; // chain subsequent chars after this one
+    }
+    submit(envs);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [docId, submit]);
 
   const deleteRange = useCallback((start: number, end: number) => {
     const rga = rgaRef.current;
-    const wsClient = wsClientRef.current;
     const storage = storageRef.current;
-    if (!rga || !wsClient || !storage) return;
-
-    const ops = rga.localDeleteRange(start, end);
-    if (ops.length === 0) return;
-
-    setText(rga.getText());
-    storage.setClock(rga.getClock());
-
-    ops.forEach(op => {
-      storage.addLocalOp(op);
-      storage.addPendingOp(op);
-    });
-
-    setPendingOpsCount(storage.getPendingOps().length);
-
-    if (connectionStatus === 'connected') {
-      wsClient.sendBatchOperations(ops);
+    if (!storage) return;
+    const targets: ElemId[] = [];
+    for (let i = start; i < end; i++) {
+      const el = rga.visibleElementAt(i);
+      if (el) targets.push(el.id);
     }
-  }, [connectionStatus]);
-
-  const sendCursorPosition = useCallback((position: number, selectionStart?: number, selectionEnd?: number) => {
-    const wsClient = wsClientRef.current;
-    if (!wsClient || connectionStatus !== 'connected') return;
-
-    const last = lastCursorSentRef.current;
-    if (last && last.position === position && last.selectionStart === selectionStart && last.selectionEnd === selectionEnd) {
-      return;
+    const envs: Envelope[] = [];
+    for (const target of targets) {
+      const seq = storage.nextSeq();
+      const env = makeDelete(docId, actorIdRef.current, seq, target);
+      rga.apply(env);
+      envs.push(env);
     }
+    submit(envs);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [docId, submit]);
 
-    if (cursorThrottleRef.current) {
-      window.clearTimeout(cursorThrottleRef.current);
-    }
-
-    cursorThrottleRef.current = window.setTimeout(() => {
-      wsClient.sendCursor({
-        siteId: siteIdRef.current,
-        userName,
-        cursorPosition: position,
-        selectionStart,
-        selectionEnd
-      });
-      lastCursorSentRef.current = { position, selectionStart, selectionEnd };
-    }, 50);
-  }, [connectionStatus, docId, userName]);
-
-  const startReplay = useCallback(async (timestamp: string) => {
+  const sendCursorPosition = useCallback((index: number) => {
+    const ws = wsRef.current;
     const rga = rgaRef.current;
-    if (!rga) return;
-
-    setIsReplaying(true);
-
-    try {
-      const response = await fetch(getApiUrl(`/api/docs/${docId}/history?until=${encodeURIComponent(timestamp)}`));
-      const data = await response.json();
-
-      const replayRga = new RGA(siteIdRef.current);
-      data.operations.forEach((op: Operation) => {
-        replayRga.applyRemoteOp(op);
-      });
-
-      setHistoryText(replayRga.getText());
-    } catch (e) {
-      console.error('Failed to load history:', e);
-      setIsReplaying(false);
-    }
-  }, [docId]);
-
-  const stopReplay = useCallback(() => {
-    setIsReplaying(false);
-    setHistoryText(null);
+    if (!ws || ws.getStatus() !== 'connected') return;
+    ws.sendCursor(rga.anchorForIndex(index));
   }, []);
 
-  const getAllOperations = useCallback((): Operation[] => {
-    return [...allOpsRef.current];
+  const requestCompaction = useCallback(() => {
+    wsRef.current?.requestCompaction();
   }, []);
 
   return {
-    text: isReplaying && historyText !== null ? historyText : text,
-    rga,
+    text,
     insertText,
     deleteRange,
     cursors,
-    connectedSites,
+    connectedActors,
     connectionStatus,
-    pendingOpsCount,
+    opStates,
+    versionVector,
+    stateHash,
+    watermark,
     sendCursorPosition,
-    historyText,
-    isReplaying,
-    startReplay,
-    stopReplay,
-    getAllOperations,
-    siteId: siteIdRef.current
+    requestCompaction,
+    actorId: actorIdRef.current,
   };
 }

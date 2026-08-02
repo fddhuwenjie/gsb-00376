@@ -1,51 +1,81 @@
+"""WebSocket connection manager.
+
+Enforces **one active socket per actor** for a document.  Each connection is
+tagged with a monotonically increasing *epoch*; when the same actor reconnects,
+the old epoch is superseded.  Messages that arrive from — or are about to be
+delivered to — a superseded socket are dropped, so a straggling old connection
+can never overwrite a client that has already resynced to a fresh snapshot.
+"""
+
+from __future__ import annotations
+
 import json
 import logging
-from typing import Dict, Set
-from fastapi import WebSocket
 from collections import defaultdict
+from typing import Dict, Optional
 
-logging.basicConfig(level=logging.INFO)
+from fastapi import WebSocket
+
 logger = logging.getLogger(__name__)
 
 
 class ConnectionManager:
-    def __init__(self):
-        self.doc_connections: Dict[str, Dict[str, WebSocket]] = defaultdict(dict)
-        self.site_info: Dict[str, Dict[str, str]] = defaultdict(dict)
+    def __init__(self) -> None:
+        # doc_id -> actor_id -> websocket
+        self._sockets: Dict[str, Dict[str, WebSocket]] = defaultdict(dict)
+        # doc_id -> actor_id -> epoch (current active epoch for that actor)
+        self._epochs: Dict[str, Dict[str, int]] = defaultdict(dict)
+        # doc_id -> actor_id -> user name
+        self._names: Dict[str, Dict[str, str]] = defaultdict(dict)
 
-    async def connect(self, doc_id: str, site_id: str, user_name: str, websocket: WebSocket):
-        self.doc_connections[doc_id][site_id] = websocket
-        self.site_info[doc_id][site_id] = user_name
-        logger.info(f"Site {site_id} ({user_name}) connected to document {doc_id}")
+    def next_epoch(self, doc_id: str, actor_id: str) -> int:
+        """Allocate a new epoch for an actor, superseding any previous socket."""
+        current = self._epochs[doc_id].get(actor_id, 0)
+        return current + 1
 
-    def disconnect(self, doc_id: str, site_id: str):
-        if site_id in self.doc_connections[doc_id]:
-            del self.doc_connections[doc_id][site_id]
-        if site_id in self.site_info[doc_id]:
-            del self.site_info[doc_id][site_id]
-        logger.info(f"Site {site_id} disconnected from document {doc_id}")
+    def register(
+        self, doc_id: str, actor_id: str, epoch: int, user_name: str, ws: WebSocket
+    ) -> None:
+        self._sockets[doc_id][actor_id] = ws
+        self._epochs[doc_id][actor_id] = epoch
+        self._names[doc_id][actor_id] = user_name
+        logger.info("actor %s connected to %s (epoch %d)", actor_id, doc_id, epoch)
 
-    async def broadcast(self, doc_id: str, message: dict, exclude_site_id: str = None):
-        message_json = json.dumps(message)
-        for site_id, websocket in self.doc_connections[doc_id].items():
-            if site_id != exclude_site_id:
-                try:
-                    await websocket.send_text(message_json)
-                except Exception as e:
-                    logger.error(f"Error sending to site {site_id}: {e}")
+    def is_current(self, doc_id: str, actor_id: str, epoch: int) -> bool:
+        return self._epochs[doc_id].get(actor_id) == epoch
 
-    async def send_to_site(self, doc_id: str, site_id: str, message: dict):
-        if site_id in self.doc_connections[doc_id]:
+    def unregister(self, doc_id: str, actor_id: str, epoch: int) -> None:
+        """Remove a socket only if it is still the current epoch (a late close
+        from a superseded socket must not evict the fresh one)."""
+        if self._epochs[doc_id].get(actor_id) != epoch:
+            return
+        self._sockets[doc_id].pop(actor_id, None)
+        self._names[doc_id].pop(actor_id, None)
+        logger.info("actor %s disconnected from %s (epoch %d)", actor_id, doc_id, epoch)
+
+    async def send(self, doc_id: str, actor_id: str, message: dict) -> None:
+        ws = self._sockets[doc_id].get(actor_id)
+        if not ws:
+            return
+        try:
+            await ws.send_text(json.dumps(message))
+        except Exception as e:  # pragma: no cover - network best effort
+            logger.warning("send to %s failed: %s", actor_id, e)
+
+    async def broadcast(
+        self, doc_id: str, message: dict, exclude_actor_id: Optional[str] = None
+    ) -> None:
+        payload = json.dumps(message)
+        for actor_id, ws in list(self._sockets[doc_id].items()):
+            if actor_id == exclude_actor_id:
+                continue
             try:
-                await self.doc_connections[doc_id][site_id].send_text(json.dumps(message))
-            except Exception as e:
-                logger.error(f"Error sending to site {site_id}: {e}")
+                await ws.send_text(payload)
+            except Exception as e:  # pragma: no cover
+                logger.warning("broadcast to %s failed: %s", actor_id, e)
 
-    def get_connected_sites(self, doc_id: str) -> Dict[str, str]:
-        return dict(self.site_info[doc_id])
-
-    def is_connected(self, doc_id: str, site_id: str) -> bool:
-        return site_id in self.doc_connections[doc_id]
+    def connected_actors(self, doc_id: str) -> Dict[str, str]:
+        return dict(self._names[doc_id])
 
 
 manager = ConnectionManager()
