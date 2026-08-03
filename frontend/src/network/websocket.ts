@@ -1,100 +1,114 @@
-import { Operation, CursorInfo } from '../crdt/rga';
+import { Envelope } from '../crdt/rga';
 
-export type ConnectionStatus = 'connecting' | 'connected' | 'disconnected' | 'reconnecting';
+export type ConnectionStatus =
+  | 'connecting' | 'connected' | 'disconnected' | 'reconnecting';
 
-export interface WSMessage {
-  type: string;
-  [key: string]: any;
+export interface RemoteCursor {
+  actorId: string;
+  userName: string;
+  anchor: string | null;
+  anchorDir: 1 | -1;
+  selAnchor: string | null;
+  selAnchorDir: 1 | -1;
+}
+
+export interface WelcomeData {
+  documentId: string;
+  actorId: string;
+  epoch: number;
+  versionVector: Record<string, number>;
+  operations: Envelope[];
+  snapshot?: {
+    documentId: string;
+    versionVector: Record<string, number>;
+    baseVersionVector: Record<string, number>;
+    rga: any;
+    visibleHash: string;
+    structureHash: string;
+  };
+  cursors: RemoteCursor[];
+  connectedSites: Record<string, string>;
 }
 
 export interface WSCallbacks {
-  onWelcome?: (data: {
-    docId: string;
-    siteId: string;
-    operations: Operation[];
-    cursors: CursorInfo[];
-    connectedSites: Record<string, string>;
-  }) => void;
-  onOperation?: (op: Operation) => void;
-  onCursor?: (cursor: CursorInfo) => void;
-  onSiteJoined?: (data: { siteId: string; userName: string; connectedSites: Record<string, string> }) => void;
-  onSiteLeft?: (data: { siteId: string; connectedSites: Record<string, string> }) => void;
-  onOpAck?: (data: { clock: number; status: string; nodeId: string }) => void;
-  onBatchAck?: (data: { results: Array<{ clock: number; status: string; nodeId: string }> }) => void;
+  onWelcome?: (data: WelcomeData) => void;
+  onOperation?: (env: Envelope) => void;
+  onCursor?: (cursor: RemoteCursor) => void;
+  onSiteJoined?: (data: { actorId: string; userName: string }) => void;
+  onSiteLeft?: (data: { actorId: string }) => void;
+  onOpAck?: (ack: { opId: string; status: string; watermark: number; epoch: number }) => void;
   onStatusChange?: (status: ConnectionStatus) => void;
   onError?: (error: Event) => void;
 }
 
+/**
+ * Exactly one active socket per document at any time. Every connection is
+ * tagged with an increasing ``epoch``. Any message received from an old
+ * connection is ignored so that late arrivals can never overwrite a newer
+ * snapshot or document state.
+ */
 export class WebSocketClient {
   private ws: WebSocket | null = null;
   private docId: string;
-  private siteId: string;
+  private actorId: string;
   private userName: string;
   private callbacks: WSCallbacks;
   private status: ConnectionStatus = 'disconnected';
   private reconnectAttempts = 0;
-  private maxReconnectAttempts = 10;
-  private reconnectDelay = 1000;
+  private maxReconnectAttempts = 20;
+  private reconnectDelay = 500;
   private reconnectTimer: number | null = null;
   private pingTimer: number | null = null;
-  private lastSyncTime: string | null = null;
-  private pendingOps: Operation[] = [];
+  private ackTimer: number | null = null;
+  private epoch = 0;
+  private currentConnectionId = 0;
   private url: string;
+  private clientVV: () => Record<string, number>;
 
-  constructor(docId: string, siteId: string, userName: string, callbacks: WSCallbacks = {}) {
+  constructor(
+    docId: string,
+    actorId: string,
+    userName: string,
+    clientVV: () => Record<string, number>,
+    callbacks: WSCallbacks = {},
+  ) {
     this.docId = docId;
-    this.siteId = siteId;
+    this.actorId = actorId;
     this.userName = userName;
+    this.clientVV = clientVV;
     this.callbacks = callbacks;
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const isDev = import.meta.env.DEV;
-    const host = isDev ? 'localhost:8000' : window.location.host;
+    const host = import.meta.env.DEV ? 'localhost:8000' : window.location.host;
     this.url = `${protocol}//${host}/ws/${docId}`;
   }
 
-  getStatus(): ConnectionStatus {
-    return this.status;
-  }
-
-  getLastSyncTime(): string | null {
-    return this.lastSyncTime;
-  }
-
-  setLastSyncTime(time: string): void {
-    this.lastSyncTime = time;
-  }
+  getStatus(): ConnectionStatus { return this.status; }
+  getEpoch(): number { return this.epoch; }
 
   connect(): void {
     if (this.ws && (this.status === 'connected' || this.status === 'connecting')) {
       return;
     }
-
     this.setStatus('connecting');
-
     try {
       this.ws = new WebSocket(this.url);
     } catch (e) {
       this.handleError(e as Event);
       return;
     }
-
-    this.ws.onopen = this.handleOpen.bind(this);
-    this.ws.onmessage = this.handleMessage.bind(this);
-    this.ws.onclose = this.handleClose.bind(this);
-    this.ws.onerror = this.handleError.bind(this);
+    const connId = ++this.currentConnectionId;
+    this.ws.onopen = () => this.handleOpen(connId);
+    this.ws.onmessage = (ev) => this.handleMessage(connId, ev);
+    this.ws.onclose = (ev) => this.handleClose(connId, ev);
+    this.ws.onerror = (ev) => this.handleError(ev);
   }
 
   disconnect(): void {
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-    if (this.pingTimer) {
-      clearInterval(this.pingTimer);
-      this.pingTimer = null;
-    }
+    if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
+    if (this.pingTimer) { clearInterval(this.pingTimer); this.pingTimer = null; }
+    if (this.ackTimer) { clearInterval(this.ackTimer); this.ackTimer = null; }
     if (this.ws) {
-      this.ws.close();
+      try { this.ws.close(); } catch { /* noop */ }
       this.ws = null;
     }
     this.setStatus('disconnected');
@@ -108,74 +122,54 @@ export class WebSocketClient {
     }
   }
 
-  private handleOpen(): void {
+  private handleOpen(connId: number): void {
+    if (connId !== this.currentConnectionId) return;
     this.reconnectAttempts = 0;
-    this.reconnectDelay = 1000;
+    this.reconnectDelay = 500;
     this.setStatus('connected');
-
-    this.send({
+    this.sendRaw({
       type: 'hello',
-      siteId: this.siteId,
+      actorId: this.actorId,
       userName: this.userName,
-      docId: this.docId,
-      lastSyncTime: this.lastSyncTime
+      documentId: this.docId,
+      versionVector: this.clientVV(),
     });
-
     this.startPing();
+    this.startAckLoop();
   }
 
-  private handleMessage(event: MessageEvent): void {
-    try {
-      const data = JSON.parse(event.data);
-      this.handleIncomingMessage(data);
-    } catch (e) {
-      console.error('Error parsing message:', e);
+  private handleMessage(connId: number, event: MessageEvent): void {
+    if (connId !== this.currentConnectionId) return; // stale connection
+    let data: any;
+    try { data = JSON.parse(event.data); } catch { return; }
+
+    if (data.epoch !== undefined && data.epoch !== this.epoch && data.type !== 'welcome') {
+      // welcome establishes the epoch
     }
-  }
 
-  private handleIncomingMessage(data: WSMessage): void {
     switch (data.type) {
       case 'welcome':
-        this.lastSyncTime = new Date().toISOString();
-        this.callbacks.onWelcome?.({
-          docId: data.docId,
-          siteId: data.siteId,
-          operations: data.operations || [],
-          cursors: data.cursors || [],
-          connectedSites: data.connectedSites || {}
-        });
-        this.flushPendingOps();
+        this.epoch = data.epoch;
+        this.callbacks.onWelcome?.(data as WelcomeData);
         break;
       case 'op':
-        this.lastSyncTime = data.timestamp || new Date().toISOString();
-        this.callbacks.onOperation?.(data as unknown as Operation);
+        this.callbacks.onOperation?.(data as Envelope);
         break;
       case 'cursor':
-        this.callbacks.onCursor?.(data as unknown as CursorInfo);
+        this.callbacks.onCursor?.(data as RemoteCursor);
         break;
       case 'site_joined':
-        this.callbacks.onSiteJoined?.({
-          siteId: data.siteId,
-          userName: data.userName,
-          connectedSites: data.connectedSites || {}
-        });
+        this.callbacks.onSiteJoined?.({ actorId: data.actorId, userName: data.userName });
         break;
       case 'site_left':
-        this.callbacks.onSiteLeft?.({
-          siteId: data.siteId,
-          connectedSites: data.connectedSites || {}
-        });
+        this.callbacks.onSiteLeft?.({ actorId: data.actorId });
         break;
       case 'op_ack':
         this.callbacks.onOpAck?.({
-          clock: data.clock,
+          opId: data.opId,
           status: data.status,
-          nodeId: data.nodeId
-        });
-        break;
-      case 'batch_ack':
-        this.callbacks.onBatchAck?.({
-          results: data.results || []
+          watermark: data.watermark,
+          epoch: data.epoch,
         });
         break;
       case 'pong':
@@ -183,126 +177,63 @@ export class WebSocketClient {
     }
   }
 
-  private handleClose(event: CloseEvent): void {
-    if (this.pingTimer) {
-      clearInterval(this.pingTimer);
-      this.pingTimer = null;
-    }
-
+  private handleClose(connId: number, _ev: CloseEvent): void {
+    if (connId !== this.currentConnectionId) return;
+    if (this.pingTimer) { clearInterval(this.pingTimer); this.pingTimer = null; }
+    if (this.ackTimer) { clearInterval(this.ackTimer); this.ackTimer = null; }
     if (this.status === 'connected' || this.status === 'connecting') {
-      this.setStatus('disconnected');
+      this.setStatus('reconnecting');
       this.attemptReconnect();
     }
   }
 
   private handleError(error: Event): void {
     console.error('WebSocket error:', error);
-    if (error instanceof ErrorEvent) {
-      console.error('Error message:', error.message);
-      console.error('Error filename:', error.filename);
-      console.error('Error lineno:', error.lineno);
-    }
     this.callbacks.onError?.(error);
   }
 
   private startPing(): void {
     this.pingTimer = window.setInterval(() => {
       if (this.status === 'connected' && this.ws?.readyState === WebSocket.OPEN) {
-        this.send({ type: 'ping', timestamp: Date.now() });
+        this.sendRaw({ type: 'ping', timestamp: Date.now() });
       }
     }, 30000);
   }
 
+  private startAckLoop(): void {
+    this.ackTimer = window.setInterval(() => {
+      if (this.status === 'connected' && this.ws?.readyState === WebSocket.OPEN) {
+        this.sendRaw({ type: 'ack', versionVector: this.clientVV() });
+      }
+    }, 5000);
+  }
+
   private attemptReconnect(): void {
     if (this.reconnectAttempts >= this.maxReconnectAttempts) {
-      console.error('Max reconnect attempts reached');
       this.setStatus('disconnected');
       return;
     }
-
     this.reconnectAttempts++;
-    this.setStatus('reconnecting');
-
-    const delay = Math.min(this.reconnectDelay * Math.pow(1.5, this.reconnectAttempts - 1), 30000);
-
+    const delay = Math.min(this.reconnectDelay * Math.pow(1.5, this.reconnectAttempts - 1), 15000);
     this.reconnectTimer = window.setTimeout(() => {
-      if (this.status === 'reconnecting') {
-        this.connect();
-      }
+      if (this.status === 'reconnecting') this.connect();
     }, delay);
   }
 
-  send(data: WSMessage): boolean {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      return false;
-    }
-    try {
-      this.ws.send(JSON.stringify(data));
-      return true;
-    } catch (e) {
-      console.error('Error sending message:', e);
-      return false;
-    }
+  sendRaw(data: Record<string, unknown>): boolean {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+    try { this.ws.send(JSON.stringify(data)); return true; }
+    catch { return false; }
   }
 
-  sendOperation(op: Operation): boolean {
-    const success = this.send({
-      ...op,
-      type: 'op'
-    });
-    if (!success) {
-      this.pendingOps.push(op);
-    }
-    return success;
+  sendEnvelope(env: Envelope): boolean {
+    return this.sendRaw({ type: 'op', epoch: this.epoch, ...env });
   }
 
-  sendBatchOperations(ops: Operation[]): boolean {
-    const success = this.send({
-      type: 'batch_ops',
-      siteId: this.siteId,
-      docId: this.docId,
-      operations: ops
-    });
-    if (!success) {
-      this.pendingOps.push(...ops);
-    }
-    return success;
-  }
-
-  sendCursor(cursor: Omit<CursorInfo, 'timestamp'>): boolean {
-    return this.send({
-      type: 'cursor',
-      ...cursor
-    });
-  }
-
-  queueOperation(op: Operation): void {
-    this.pendingOps.push(op);
-  }
-
-  getPendingOperations(): Operation[] {
-    return [...this.pendingOps];
-  }
-
-  clearPendingOperations(clocks: number[] = []): void {
-    if (clocks.length === 0) {
-      this.pendingOps = [];
-    } else {
-      const clockSet = new Set(clocks);
-      this.pendingOps = this.pendingOps.filter(op => !clockSet.has(op.clock));
-    }
-  }
-
-  private flushPendingOps(): void {
-    if (this.pendingOps.length === 0) return;
-
-    const ops = [...this.pendingOps];
-    this.pendingOps = [];
-
-    if (ops.length > 1) {
-      this.sendBatchOperations(ops);
-    } else {
-      this.sendOperation(ops[0]);
-    }
+  sendCursor(cursor: {
+    anchor: string | null; anchorDir: 1 | -1;
+    selAnchor: string | null; selAnchorDir: 1 | -1;
+  }): boolean {
+    return this.sendRaw({ type: 'cursor', ...cursor });
   }
 }

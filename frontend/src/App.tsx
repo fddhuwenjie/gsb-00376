@@ -16,18 +16,19 @@ const App: React.FC = () => {
 
   const {
     text,
+    doc,
     insertText,
     deleteRange,
-    cursors,
+    remoteCursors,
     connectedSites,
     connectionStatus,
-    pendingOpsCount,
-    sendCursorPosition,
-    isReplaying,
-    startReplay,
-    stopReplay,
-    getAllOperations,
-    siteId
+    unconfirmedCount,
+    pendingCount,
+    duplicateCount,
+    sendCursor,
+    timeline,
+    actorId,
+    visibleHash,
   } = useEditor({ docId, userName });
 
   const handleNameSubmit = (e: React.FormEvent) => {
@@ -39,15 +40,8 @@ const App: React.FC = () => {
     }
   };
 
-  const wordCount = useMemo(() => {
-    const t = text.trim();
-    if (!t) return 0;
-    return t.length;
-  }, [text]);
-
-  const lineCount = useMemo(() => {
-    return text.split('\n').length;
-  }, [text]);
+  const wordCount = useMemo(() => text.trim().length, [text]);
+  const lineCount = useMemo(() => text.split('\n').length, [text]);
 
   if (showNameInput) {
     return (
@@ -57,27 +51,16 @@ const App: React.FC = () => {
             欢迎使用 CRDT 协同编辑器
           </h1>
           <form onSubmit={handleNameSubmit}>
-            <label className="block text-sm font-medium text-gray-700 mb-2">
-              请输入你的昵称
-            </label>
-            <input
-              type="text"
-              value={tempName}
-              onChange={(e) => setTempName(e.target.value)}
-              className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent mb-4"
-              placeholder="输入昵称..."
-              autoFocus
-            />
-            <button
-              type="submit"
-              className="w-full bg-blue-500 text-white py-2 px-4 rounded-lg hover:bg-blue-600 transition-colors font-medium"
-            >
+            <label className="block text-sm font-medium text-gray-700 mb-2">请输入你的昵称</label>
+            <input type="text" value={tempName} onChange={(e) => setTempName(e.target.value)}
+              className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 mb-4"
+              placeholder="输入昵称..." autoFocus />
+            <button type="submit"
+              className="w-full bg-blue-500 text-white py-2 px-4 rounded-lg hover:bg-blue-600 font-medium">
               进入编辑器
             </button>
           </form>
-          <p className="mt-4 text-sm text-gray-500 text-center">
-            文档 ID: {docId}
-          </p>
+          <p className="mt-4 text-sm text-gray-500 text-center">文档 ID: {docId}</p>
         </div>
       </div>
     );
@@ -89,69 +72,38 @@ const App: React.FC = () => {
         <Toolbar
           docId={docId}
           connectionStatus={connectionStatus}
-          pendingOpsCount={pendingOpsCount}
+          unconfirmedCount={unconfirmedCount}
+          pendingCount={pendingCount}
+          duplicateCount={duplicateCount}
           connectedSites={connectedSites}
-          siteId={siteId}
+          actorId={actorId}
           userName={userName}
+          visibleHash={visibleHash}
         />
-
-        <Timeline
-          docId={docId}
-          onReplay={startReplay}
-          onStopReplay={stopReplay}
-          isReplaying={isReplaying}
-          allOperations={getAllOperations()}
-        />
-
-        {isReplaying && (
-          <div className="bg-yellow-50 border-l-4 border-yellow-400 p-4 mb-4 rounded">
-            <div className="flex items-center">
-              <div className="flex-shrink-0">
-                <svg className="h-5 w-5 text-yellow-400" viewBox="0 0 20 20" fill="currentColor">
-                  <path fillRule="evenodd" d="M8.257 3.099c.765-1.36 2.722-1.36 3.486 0l5.58 9.92c.75 1.334-.213 2.98-1.742 2.98H4.42c-1.53 0-2.493-1.646-1.743-2.98l5.58-9.92zM11 13a1 1 0 11-2 0 1 1 0 012 0zm-1-8a1 1 0 00-1 1v3a1 1 0 002 0V6a1 1 0 00-1-1z" clipRule="evenodd" />
-                </svg>
-              </div>
-              <div className="ml-3">
-                <p className="text-sm text-yellow-700">
-                  <strong>历史回放模式</strong> - 你正在查看历史版本，无法编辑。
-                </p>
-              </div>
-              <button
-                onClick={stopReplay}
-                className="ml-auto px-3 py-1 text-sm bg-yellow-500 text-white rounded hover:bg-yellow-600"
-              >
-                返回编辑
-              </button>
-            </div>
-          </div>
-        )}
-
+        <Timeline entries={timeline} />
         <div className="bg-white rounded-lg shadow p-4 mb-4">
           <div className="flex items-center justify-between mb-3">
             <h2 className="text-lg font-medium text-gray-700">文档内容</h2>
-            <div className="text-sm text-gray-500">
-              {wordCount} 字 | {lineCount} 行
-            </div>
+            <div className="text-sm text-gray-500">{wordCount} 字 | {lineCount} 行</div>
           </div>
           <Editor
             text={text}
+            doc={doc}
             onInsert={insertText}
             onDelete={deleteRange}
-            onCursorChange={sendCursorPosition}
-            cursors={cursors}
-            localSiteId={siteId}
-            isReplaying={isReplaying}
+            onCursorChange={sendCursor}
+            remoteCursors={remoteCursors}
+            localActorId={actorId}
           />
         </div>
-
         <div className="bg-white rounded-lg shadow p-4">
           <h3 className="text-sm font-medium text-gray-700 mb-2">使用说明</h3>
           <ul className="text-xs text-gray-500 space-y-1">
             <li>• 在两个浏览器窗口打开同一文档 URL 即可体验多人协同编辑</li>
-            <li>• 断网后可继续编辑，恢复连接后会自动同步所有修改</li>
-            <li>• 拖动时间轴滑块可以查看任意历史时刻的文档状态</li>
-            <li>• 不同颜色的光标表示不同用户的输入位置和选区</li>
-            <li>• 删除的字符以 tombstone 标记（visible=false）保留，确保合并正确性</li>
+            <li>• 断网后可继续编辑，恢复连接后自动同步；信封 opId 全局去重，重连重放不会重复字符</li>
+            <li>• 前驱未到达的操作进入 pending，依赖满足后按 actor/seq 确定性释放</li>
+            <li>• 删除引用元素 ID，先于插入到达也会最终生效；光标锚定元素 ID，目标被删后确定性移动</li>
+            <li>• 所有已知 actor 的确认水位越过 tombstone 后才压缩；旧向量重连会收到新快照</li>
           </ul>
         </div>
       </div>
